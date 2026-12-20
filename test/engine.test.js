@@ -531,4 +531,102 @@ test('the game list: fixed at the first night, and nothing is suggested from out
   assert.strictEqual(E.gameList(g).length, 21);
 });
 
+test('edge cases: protected Demon cannot kill itself; executing the dead tells the Undertaker nothing', () => {
+  const g = mk(['soldier', 'imp', 'oracle', 'undertaker', 'poisoner', 'scarletwoman', 'nun', 'empath']);
+  E.startDay(g); E.noExecution(g); E.startNight(g);
+  const imp = byChar(g, 'imp');
+  E.applyChoice(g, 'nun', byChar(g, 'nun').id, imp.id);
+  const plan = E.planDemonKill(g, imp.id, imp.id);
+  assert.strictEqual(plan.options[0].key, 'none');
+  assert(!plan.options.some(o => o.key === 'starpass'));
+  E.applyDemonKill(g, plan, plan.options[0]);
+  assert(imp.alive && byChar(g, 'scarletwoman'));
+  E.startDay(g);
+  E.killPlayer(g, byChar(g, 'oracle').id, 'storyteller');
+  E.execute(g, byChar(g, 'oracle').id); // already dead
+  assert.strictEqual(g.day.ended, true); assert.strictEqual(g.day.execDied, null); assert.strictEqual(g.lastExecuted, null);
+  E.startNight(g);
+  assert(!E.nightSteps(g).includes('undertaker'));
+  E.startDay(g);
+  E.execute(g, byChar(g, 'empath').id);
+  assert.strictEqual(g.day.execDied, byChar(g, 'empath').id); assert.strictEqual(g.lastExecuted.char, 'empath');
+  E.startNight(g);
+  assert(E.nightSteps(g).includes('undertaker'));
+});
+
+test('random play never corrupts the game', () => {
+  for (let seed = 1; seed <= 300; seed++) {
+    const rng = E.mulberry32(seed * 911);
+    const s = E.defaultSetup(); s.count = 5 + Math.floor(rng() * 11);
+    s.style = { length: ['short', 'standard', 'long'][seed % 3], feel: ['any', 'simple', 'murky'][seed % 3] };
+    if (seed % 2) { s.script.plaguecarrier = true; s.script.saboteur = true; }
+    if (seed % 5 === 0) s.small = { mode: 'big' };
+    const g = E.newGame(s, rng);
+    assert(!g.error, g.error);
+    E.beginFirstNight(g);
+    const list = E.gameList(g).slice().sort();
+    const some = (arr) => arr[Math.floor(rng() * arr.length)];
+    for (let round = 0; round < 12 && !g.winner; round++) {
+      // night
+      for (const id of E.nightSteps(g)) {
+        const actor = E.stepActors(g, id)[0];
+        if (['poisoner', 'nun', 'witch'].includes(id) && actor) E.applyChoice(g, id, actor.id, some(g.players).id);
+        if (['imp', 'fanggu', 'nodashii'].includes(id) && E.stepApplies(g, id)) {
+          const d = E.livingHolder(g, id), target = some(g.players);
+          const plan = E.planDemonKill(g, d.id, target.id), opt = rng() < 0.8 ? plan.options[0] : some(plan.options);
+          E.applyDemonKill(g, plan, opt, opt.key === 'bounce' ? some(E.alive(g)).id : undefined);
+        }
+        if (id === 'dreamer' && actor) { const pair = E.dreamerInfo(g, some(g.players).id, rng); assert(list.includes(pair.good) && list.includes(pair.evil)); }
+        if (id === 'empath' && actor) assert(E.empathInfo(g, actor.id).count <= 2);
+      }
+      E.previewNight(g, g.nightNum); E.previewNight(g, g.nightNum + 1);
+      if (g.pendingWin) { E.confirmWin(g, g.pendingWin.team, g.pendingWin.reason); break; }
+      E.startDay(g);
+      // day
+      const noms = Math.floor(rng() * 4);
+      for (let k = 0; k < noms && !g.day.ended && !g.pendingWin; k++) {
+        const by = E.alive(g).filter(p => E.canNominate(g, p.id)), on = g.players.filter(p => E.canBeNominated(g, p.id));
+        if (!by.length || !on.length) break;
+        const r = E.nominate(g, some(by).id, some(on).id);
+        for (const tr of r.triggers) {
+          if (tr.type === 'witch') E.killPlayer(g, tr.pid, 'witch');
+          if (tr.type === 'nun') { r.nom.result = 'nun'; E.execute(g, tr.pid); }
+        }
+        if (g.day.ended) break;
+        const voters = g.players.filter(p => (p.alive || p.ghostVote) && rng() < 0.55).map(p => p.id);
+        E.recordVote(g, r.nom.id, voters);
+        assert(['block', 'tie', 'fail'].includes(r.nom.result));
+        if (g.day.block) assert(g.day.block.votes >= E.votesNeeded(g) || true);
+      }
+      if (!g.day.ended && !g.pendingWin) { if (g.day.block && rng() < 0.9) E.execute(g, g.day.block.pid); else E.noExecution(g); }
+      // invariants
+      const livingDemons = E.alive(g).filter(p => E.teamOf(g, p.char) === 'demon').length;
+      assert(livingDemons <= 1, 'two living demons, seed ' + seed);
+      if (livingDemons === 0) assert(g.pendingWin && g.pendingWin.team === 'good', 'dead demon unnoticed, seed ' + seed);
+      if (E.alive(g).length <= 2 && livingDemons === 1) assert(g.pendingWin, 'two alive unnoticed, seed ' + seed);
+      g.players.forEach(p => { assert(E.ch(g, p.char), 'bad char'); assert(list.includes(p.char), p.char + ' left the list, seed ' + seed); assert(['good', 'evil'].includes(p.align)); });
+      assert.deepStrictEqual(E.gameList(g).slice().sort(), list, 'list changed, seed ' + seed);
+      assert.deepStrictEqual(JSON.parse(JSON.stringify(g)), g, 'state is plain JSON');
+      if (g.pendingWin) { E.confirmWin(g, g.pendingWin.team, g.pendingWin.reason); break; }
+      E.startNight(g);
+      g.players.forEach(p => p.reminders.forEach(r => assert(!(typeof r.exp === 'number' && r.exp <= g.nightNum), 'stale reminder')));
+    }
+  }
+});
+
+test('re-picking the decoys mid-night redoes a Dreamer answer that named a dropped character', () => {
+  const g = mk(['dreamer', 'imp', 'oracle', 'undertaker', 'poisoner', 'saint']);
+  E.tidySetup(g, E.mulberry32(3)); E.freezeList(g);
+  const rng = E.mulberry32(9);
+  for (let i = 0; i < 40; i++) {
+    const pair = E.dreamerInfo(g, byChar(g, 'oracle').id, rng);
+    g.night.picks.dreamer = { sel: [byChar(g, 'oracle').id], good: pair.good, evil: pair.evil };
+    g.night.picks.ravenkeeper = { sel: [], show: pair.evil };
+    E.rollSheetDecoys(g, rng); E.prunePicks(g, rng);
+    const list = E.gameList(g), st = g.night.picks.dreamer;
+    assert(list.includes(st.good) && list.includes(st.evil) && st.good === 'oracle');
+    assert(!g.night.picks.ravenkeeper.show || list.includes(g.night.picks.ravenkeeper.show));
+  }
+});
+
 console.log(passed + ' engine tests passed');

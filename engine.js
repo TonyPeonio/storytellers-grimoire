@@ -258,6 +258,21 @@
   function gameList(game) { return sheetIds(game, game.sheetMode === 'full' ? 'full' : 'compact'); }
   function freezeList(game) { game.sheetCore = sheetMust(game); }
 
+  /* After the list changes mid-night, drop or redo any answer in progress that names a character no longer on it. */
+  function prunePicks(game, rng) {
+    if (!game.night) return;
+    var list = gameList(game);
+    Object.keys(game.night.picks).forEach(function (k) {
+      var st = game.night.picks[k];
+      if (st.show && list.indexOf(st.show) < 0) delete st.show;
+      if ((st.good && list.indexOf(st.good) < 0) || (st.evil && list.indexOf(st.evil) < 0)) {
+        var target = st.sel && st.sel[0] ? P(game, st.sel[0]) : null;
+        if (target) { var pair = dreamerInfo(game, target.id, rng); st.good = pair.good; st.evil = pair.evil; }
+        else { delete st.good; delete st.evil; }
+      }
+    });
+  }
+
   function setChar(game, pid, charId, rng) {
     var p = P(game, pid);
     p.char = charId; p.align = alignOfChar(game, charId);
@@ -268,6 +283,8 @@
       var free = scriptByTeam(game, gameList(game)).townsfolk.filter(function (id) { return playing.indexOf(id) < 0; });
       p.believes = free.length ? pick(free, rng) : null;
     }
+      // Once a game is running, anything that has been in play stays on its list, even if the decoys are re-picked.
+    if (game.sheetCore) [p.char, p.believes].forEach(function (id) { if (id && game.sheetCore.indexOf(id) < 0) game.sheetCore.push(id); });
   }
 
   function expectedCounts(game) {
@@ -426,7 +443,7 @@
     game.dayNum = game.nightNum;
     game.phase = 'day';
     game.night = null;
-    game.day = { num: game.dayNum, noms: [], block: null, high: 0, executed: undefined, ended: false, timerEnd: null };
+    game.day = { num: game.dayNum, noms: [], block: null, high: 0, executed: null, execDied: null, ended: false };
     var names = deaths.map(function (id) { return P(game, id).name; });
     log(game, 'Day ' + game.dayNum + ' begins. ' + (names.length ? 'Died in the night: ' + names.join(', ') + '.' : 'No one died in the night.'));
   }
@@ -542,6 +559,9 @@
       opts.push(none(d.name + ' ' + impairReasons(game, d).join(' and ') + ', so the attack does nothing.'));
     } else if (!t.alive) {
       opts.push(none(t.name + ' is already dead.'));
+    } else if (hasMark(t, 'protected')) {
+      var guard = t.reminders.filter(function (r) { return r.kind === 'protected'; })[0];
+      opts.push(none(t.name + (guard && guard.src === 'nun' ? ' is protected by the Nun tonight.' : ' is marked safe from the Demon tonight.')));
     } else if (t.id === d.id) {
       if (d.char === 'imp') {
         var aliveNow = alive(game).length;
@@ -557,9 +577,6 @@
       } else {
         opts.push(kill(d.name + ' chose themself, so they die. The ' + chName(game, d.char) + ' does not pass the role on.'));
       }
-    } else if (hasMark(t, 'protected')) {
-      var guard = t.reminders.filter(function (r) { return r.kind === 'protected'; })[0];
-      opts.push(none(t.name + (guard && guard.src === 'nun' ? ' is protected by the Nun tonight.' : ' is marked safe from the Demon tonight.')));
     } else if (t.char === 'soldier' && !impaired(game, t)) {
       opts.push(none(t.name + ' is the Soldier and is safe from the Demon.'));
     } else if (d.char === 'fanggu' && !game.flags.fangJumped && teamOf(game, t.char) === 'outsider') {
@@ -711,15 +728,18 @@
   }
   function execute(game, pid) {
     var p = P(game, pid);
-    if (game.day) { game.day.executed = pid; game.day.ended = true; game.day.block = null; }
-    game.lastExecuted = { pid: pid, char: p.char, dayNum: game.dayNum };
+    if (game.day) { game.day.executed = pid; game.day.ended = true; game.day.block = null; game.day.execDied = null; }
+    // Only a death by execution counts for the Undertaker: executing a dead player changes nothing.
     if (!p.alive) { log(game, p.name + ' is executed, but was already dead.'); return; }
+    game.lastExecuted = { pid: pid, char: p.char, dayNum: game.dayNum };
+    if (game.day) game.day.execDied = pid;
     if (teamOf(game, p.char) === 'demon' && !game.flags.sabUsed) {
       var sab = game.players.filter(function (q) { return q.alive && q.char === 'saboteur' && !impaired(game, q); })[0];
       if (sab) {
         game.flags.sabUsed = true;
         log(game, p.name + ' is executed, but the Saboteur, ' + sab.name + ', dies instead. ' + p.name + ' lives.');
         game.lastExecuted = { pid: sab.id, char: 'saboteur', dayNum: game.dayNum };
+        if (game.day) game.day.execDied = sab.id;
         killPlayer(game, sab.id, 'execution');
         return;
       }
@@ -760,7 +780,7 @@
     ch: ch, chName: chName, teamOf: teamOf, alignOfChar: alignOfChar, scriptByTeam: scriptByTeam,
     weightedSample: weightedSample, cleanStyle: cleanStyle, styleWeight: styleWeight, estimate: estimate,
     cleanSmall: cleanSmall, rulesFor: rulesFor, evilMeets: evilMeets, demonFrom: demonFrom, houseRules: houseRules,
-    sheetMust: sheetMust, rollSheetDecoys: rollSheetDecoys, sheetIds: sheetIds, gameList: gameList, freezeList: freezeList,
+    sheetMust: sheetMust, rollSheetDecoys: rollSheetDecoys, sheetIds: sheetIds, gameList: gameList, freezeList: freezeList, prunePicks: prunePicks,
     nightOrderFor: nightOrderFor, appliesOn: appliesOn, stepActors: stepActors, previewNight: previewNight,
     defaultSetup: defaultSetup, scriptIds: scriptIds, rollBag: rollBag, newGame: newGame, rerollAll: rerollAll,
     reshuffleSeats: reshuffleSeats, tidySetup: tidySetup, setChar: setChar, expectedCounts: expectedCounts,

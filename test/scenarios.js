@@ -626,6 +626,63 @@ let passed = 0;
     assert.match(await text(page), /cannot fill a game of/);
   });
 
+  await test('safety net: a faulting step is put back, a broken screen offers a way out, and a report can be copied', async (page) => {
+    await cast(page, ['dreamer', 'imp', 'undertaker', 'poisoner', 'ravenkeeper', 'saint', 'slayer']);
+    const before = JSON.stringify(await state(page));
+    // a step that half-changes the game and then faults
+    await page.g(() => { window.__grimoire.A['night-next'] = () => { window.__grimoire.S.game.players[0].alive = false; throw new Error('test fault in a step'); }; });
+    errors.length = 0;
+    await page.click2('[data-act="night-next"]');
+    assert.match(await page.locator('#toast').innerText(), /put back/);
+    assert.strictEqual(JSON.stringify(await state(page)), before, 'game restored exactly');
+    assert.match(await text(page), /Dusk/);
+    assert.strictEqual(await page.g(() => window.__grimoire.errors.length), 1);
+    await page.click2('[data-act="menu"]');
+    assert.match(await text(page, '#sheet-layer'), /Report a problem \(1 logged\)[\s\S]*Version 20/);
+    await page.click2('[data-act="report-open"]');
+    const report = JSON.parse(await page.inputValue('#report-out'));
+    assert.strictEqual(report.faults[0].message, 'test fault in a step'); assert(report.lastSteps.includes('night-next')); assert(report.save.game.players.length === 7);
+    await page.click2('[data-act="report-clear"]');
+    assert.strictEqual(await page.g(() => window.__grimoire.errors.length), 0);
+    await page.click2('[data-act="sheet-close"]');
+    // a saved game that cannot be drawn: the app still opens and offers undo and a restart
+    await page.g(() => { const S = window.__grimoire.S; S.game.night.stepId = 'empath'; S.game.players.forEach((p) => { if (p.char === 'dreamer') p.char = 'empath'; }); S.game.players[1].reminders = null; localStorage.setItem('grimoire.v1', JSON.stringify(S)); });
+    await page.reload(); await page.waitForFunction(() => window.__grimoire && window.__grimoire.S);
+    assert.doesNotMatch(await text(page), /could not be shown/); // repaired on load: reminders restored
+    await page.g(() => { window.__grimoire.S.game.day = null; window.__grimoire.S.game.phase = 'day'; localStorage.setItem('grimoire.v1', JSON.stringify(window.__grimoire.S)); });
+    await page.reload(); await page.waitForFunction(() => window.__grimoire && window.__grimoire.S);
+    assert.match(await text(page), /Who is at the table tonight/); // an unplayable save is dropped, names kept
+    assert.strictEqual(await page.inputValue('#name-0'), 'Ada');
+    errors.length = 0;
+  });
+
+  await test('executing a player who is already dead ends the day without feeding the Undertaker', async (page) => {
+    await cast(page, ['undertaker', 'imp', 'empath', 'poisoner', 'mayor', 'saint', 'slayer']);
+    await page.click2('[data-act="night-goto"][data-id="dawn"]'); await page.click2('[data-act="start-day"]');
+    await page.click2('[data-act="tab"][data-t="town"]'); await page.locator('.tok', { hasText: 'Cleo' }).click();
+    await page.click2('#sheet-layer [data-act="kill"]'); await page.click2('[data-act="sheet-close"]');
+    await page.click2('[data-act="tab"][data-t="phase"]');
+    await page.click2('[data-act="nom-open"]'); await pickName(page, '#sheet-layer', 'Ada'); await pickName(page, '#sheet-layer', 'Cleo');
+    for (const v of ['Ada', 'Bram', 'Dov', 'Esme']) await pickName(page, '#sheet-layer', v);
+    await page.click2('[data-act="vote-lock"]'); await page.click2('#sheet-layer [data-act="sheet-close"]');
+    await page.click2('[data-act="exec-block"]');
+    assert.match(await text(page), /Cleo was executed[\s\S]*already dead, so nothing changes/);
+    await page.click2('[data-act="start-night"]');
+    assert.match(await text(page), /No one died by execution today/);
+    assert.doesNotMatch(await page.locator('.steps').innerText(), /Undertaker/);
+  });
+
+  await test('a player named after a character is not turned into a role link', async (page) => {
+    await page.fill('#name-0', 'Mayor'); await page.fill('#name-1', 'Saint');
+    await cast(page, ['undertaker', 'imp', 'empath', 'poisoner', 'mayor', 'saint', 'slayer']);
+    await page.click2('[data-act="night-goto"][data-id="poisoner"]');
+    await pickName(page, '#main', 'Mayor'); await page.click2('[data-act="choice-confirm"]');
+    await page.click2('[data-act="tab"][data-t="log"]');
+    assert.match(await text(page), /poisons Mayor/);
+    assert.strictEqual(await page.locator('#main .log-li .clink', { hasText: /^Mayor$/ }).count(), 0);
+    assert.strictEqual(await page.locator('#main .log-li .clink', { hasText: 'Poisoner' }).count(), 1);
+  });
+
   await browser.close();
   console.log(errors.length ? 'ERRORS:\n' + errors.join('\n\n') : passed + ' interface scenarios passed');
   process.exit(errors.length ? 1 : 0);

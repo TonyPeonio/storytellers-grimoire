@@ -3,6 +3,7 @@
   'use strict';
   const D = window.CT_DATA, E = window.CT_ENGINE;
   const KEY = 'grimoire.v1';
+  const VERSION = '2026-12-20 d';
   const rng = Math.random;
   const $ = (sel) => document.querySelector(sel);
 
@@ -11,6 +12,21 @@
     timer: { dur: 300, left: 300, end: null, rang: false } };
   let undoStack = [];
   let hadLocal = false, touched = false, started = false;
+
+  // ---------- problem log: what went wrong, for a report the Storyteller can copy ----------
+  let errLog = [];
+  const recent = [];
+  try { errLog = JSON.parse(localStorage.getItem(KEY + '.errors') || '[]') || []; } catch (e) { errLog = []; }
+  function noteError(where, err) {
+    const g = S && S.game;
+    errLog.push({ at: new Date().toISOString(), version: VERSION, where: where, message: String((err && err.message) || err),
+      stack: String((err && err.stack) || '').split('\n').slice(0, 6).join('\n'), recent: recent.slice(-14),
+      phase: g ? g.phase : 'setup', night: g ? g.nightNum : 0, step: g && g.night ? g.night.stepId : null });
+    errLog = errLog.slice(-10);
+    try { localStorage.setItem(KEY + '.errors', JSON.stringify(errLog)); } catch (e) { /* storage may be unavailable */ }
+  }
+  window.addEventListener('error', (ev) => noteError('page', ev.error || ev.message));
+  window.addEventListener('unhandledrejection', (ev) => noteError('promise', ev.reason));
 
   // ---------- helpers ----------
   const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -27,6 +43,36 @@
   function fresh() {
     return { v: 1, savedAt: 0, setup: E.defaultSetup(), game: null, ui: { tab: 'setup', townView: 'st' } };
   }
+  /* Fill in anything a saved game might lack, and refuse one that cannot be played. */
+  function soundGame(g) {
+    try {
+      if (!g || !Array.isArray(g.players) || g.players.length < 1 || typeof g.phase !== 'string') return false;
+      g.custom = Array.isArray(g.custom) ? g.custom : [];
+      g.players.forEach((p) => {
+        if (!p || !p.id || typeof p.name !== 'string' || !E.ch(g, p.char)) throw new Error('bad player');
+        p.reminders = Array.isArray(p.reminders) ? p.reminders : [];
+        p.used = p.used || {}; p.notes = p.notes || '';
+        if (typeof p.alive !== 'boolean') p.alive = true;
+        if (typeof p.ghostVote !== 'boolean') p.ghostVote = true;
+        if (p.align !== 'good' && p.align !== 'evil') p.align = E.alignOfChar(g, p.char);
+        if (p.char === 'drunk' && !E.ch(g, p.believes)) p.believes = null;
+      });
+      g.count = g.players.length;
+      g.scriptIds = (Array.isArray(g.scriptIds) ? g.scriptIds : []).filter((id) => E.ch(g, id));
+      g.bluffs = (Array.isArray(g.bluffs) ? g.bluffs : []).filter((id) => E.ch(g, id));
+      g.log = Array.isArray(g.log) ? g.log : [];
+      g.flags = Object.assign({ fangJumped: false, nunSpent: false, sabUsed: false }, g.flags || {});
+      g.lastNightDeaths = Array.isArray(g.lastNightDeaths) ? g.lastNightDeaths.filter((id) => E.P(g, id)) : [];
+      if (g.lastExecuted && !E.P(g, g.lastExecuted.pid)) g.lastExecuted = null;
+      g.nightNum = g.nightNum | 0; g.dayNum = g.dayNum | 0; g.revealIdx = g.revealIdx | 0;
+      if (['review', 'reveal', 'night', 'day', 'over'].indexOf(g.phase) < 0) return false;
+      if (g.phase === 'night' && !g.night) return false;
+      if (g.phase === 'day' && !g.day) return false;
+      if (g.night) { g.night.picks = g.night.picks || {}; g.night.done = g.night.done || {}; g.night.deaths = (g.night.deaths || []).filter((id) => E.P(g, id)); g.night.stepId = g.night.stepId || 'dusk'; }
+      if (g.day) { g.day.noms = (g.day.noms || []).filter((n) => E.P(g, n.by) && E.P(g, n.on)); g.day.high = g.day.high | 0; if (g.day.block && !E.P(g, g.day.block.pid)) g.day.block = null; }
+      return true;
+    } catch (e) { return false; }
+  }
   function normalize(s) {
     const f = fresh();
     if (!s || s.v !== 1 || typeof s !== 'object') return f;
@@ -38,7 +84,7 @@
     s.setup.small = E.cleanSmall(s.setup.small);
     s.setup.count = Math.max(D.MIN_PLAYERS, Math.min(D.MAX_PLAYERS, s.setup.count | 0 || 8));
     s.ui = Object.assign({}, f.ui, s.ui || {});
-    if (s.game && (!Array.isArray(s.game.players) || !s.game.phase)) s.game = null;
+    if (s.game && !soundGame(s.game)) s.game = null;
     // A game dealt before the app kept a per-game character list plays with the whole script.
     if (s.game && !s.game.sheetDecoys) { s.game.sheetDecoys = []; s.game.sheetMode = 'full'; }
     return s;
@@ -214,8 +260,10 @@
   let nameRe = null, nameKey = '', nameMap = {};
   /* Turns every character name inside already-escaped, tag-free text into a tappable reminder. */
   function linkNames(safe) {
-    const all = D.CHARACTERS.concat(ctx().custom || []).filter((c) => c.name);
+    const taken = G() ? G().players.map((p) => p.name.toLowerCase()) : [];
+    const all = D.CHARACTERS.concat(ctx().custom || []).filter((c) => c.name && taken.indexOf(c.name.toLowerCase()) < 0);
     const key = all.map((c) => c.id + ':' + c.name).join('|');
+    if (!all.length) return safe;
     if (key !== nameKey) {
       nameKey = key; nameMap = {};
       const names = all.map((c) => { const n = esc(c.name); nameMap[n] = c.id; return n; }).sort((a, b) => b.length - a.length);
@@ -294,10 +342,28 @@
     renderCard();
     tickTimer();
   }
+  /* For callers outside a tap (start-up, timers, resizes): never let a drawing fault take the app down. */
+  function safeRender() {
+    try { render(); }
+    catch (e) { noteError('render', e); crashScreen(); }
+  }
+  function crashScreen() {
+    try {
+      U.sheet = null; U.card = null; U.info = null; U.tv = null; U.nom = null;
+      ['#sheet-layer', '#card-layer', '#info-layer', '#tv-layer'].forEach((id) => { $(id).innerHTML = ''; });
+      $('#tabs').style.display = 'none';
+      $('#main').innerHTML = `<div class="banner evil"><p class="eyebrow">Something went wrong</p><h3>This screen could not be shown</h3>
+        <p>Your game is still saved. Undo usually gets you past it. If it keeps happening, copy the report and send it to whoever looks after this app.</p>
+        <div class="stack"><button class="btn primary block" data-act="undo" ${undoStack.length ? '' : 'disabled'}>Undo the last step</button>
+        <button class="btn block" data-act="report-open">Copy a problem report</button>
+        <button class="btn block" data-act="backup-open">Back up this game</button>
+        <button class="btn block danger" data-act="abandon">Abandon this game and start over</button></div></div>`;
+    } catch (e) { /* nothing more to try */ }
+  }
   function softRender() {
     const a = document.activeElement;
     if (a && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName)) { setTimeout(softRender, 1200); return; }
-    render();
+    safeRender();
   }
   function banners() {
     const g = G();
@@ -601,10 +667,11 @@
         return `<h2>Dusk</h2>${say('Night falls again. Everyone, close your eyes.')}
           ${todo('Yesterday\'s poison and curses have worn off. The app has cleared them.')}
           ${g.nightNum < E.demonFrom(g) ? '<p class="note warn">House rule: the Demon does not attack tonight. The first attack comes on night ' + E.demonFrom(g) + '.</p>' : ''}
-          ${g.lastExecuted && g.lastExecuted.dayNum === g.nightNum - 1 ? todo(esc(P(g.lastExecuted.pid).name) + ' was executed today.') : todo('No one was executed today.')}`;
+          ${g.lastExecuted && g.lastExecuted.dayNum === g.nightNum - 1 ? todo(esc(P(g.lastExecuted.pid).name) + ' died by execution today.') : todo('No one died by execution today.')}`;
       case 'minioninfo': {
         const ms = g.players.filter((q) => E.teamOf(g, q.char) === 'minion');
         const ds = g.players.filter((q) => E.teamOf(g, q.char) === 'demon');
+        if (!ms.length || !ds.length) return `<h2>Minion info</h2><p class="note">There is no ${ms.length ? 'Demon' : 'Minion'} in play right now, so there is nothing to show. Go on to the next step.</p>`;
         return `<h2>Minion info</h2><div class="stack">${ms.map((m) => actor(m)).join('')}</div>
           ${todo('Wake ' + (ms.length > 1 ? 'all the Minions together so they see each other' : esc(ms[0].name)) + '.')}
           <button class="btn primary block" data-act="card-demon">Show: this is the Demon</button>
@@ -613,6 +680,7 @@
       case 'demoninfo': {
         const ds = g.players.filter((q) => E.teamOf(g, q.char) === 'demon');
         const ms = g.players.filter((q) => E.teamOf(g, q.char) === 'minion');
+        if (!ds.length) return '<h2>Demon info</h2><p class="note">There is no Demon in play right now, so there is nothing to show. Go on to the next step.</p>';
         return `<h2>Demon info</h2>${ds.map((d) => actor(d)).join('')}
           ${todo('Wake ' + esc(ds[0].name) + '.')}
           <button class="btn primary block" data-act="card-minions">Show: these are your Minions</button>
@@ -688,7 +756,9 @@
         return out + todo('Then put them back to sleep.');
       }
       case 'undertaker': {
-        const st = peek(id), ex = g.lastExecuted, t = P(ex.pid), show = st.show || ex.char;
+        const st = peek(id), ex = g.lastExecuted;
+        if (!ex || !P(ex.pid)) return `<h2>Undertaker</h2>${actor(p)}<p class="note">No one died by execution today, so there is nothing to show. Go on to the next step.</p>`;
+        const t = P(ex.pid), show = st.show || ex.char;
         return `<h2>Undertaker</h2>${actor(p)}${impairNote(p)}${todo('Wake ' + esc(p.name) + ' and show them who died by execution today.')}
           <p class="note">${esc(t.name)} was executed. They were the ${cl(ex.char)}.${ex.char === 'recluse' ? ' The Recluse may register as a Minion or Demon.' : ''}</p>
           <label class="field" for="ut-show">Character to show${charSelect('ut-show', show, ALL_TEAMS, 'set-show:' + id)}</label>${whatLink(show)}
@@ -757,7 +827,7 @@
     const t = U.timer;
     if (t.end && timerLeft() <= 0) {
       t.end = null; t.left = 0;
-      if (!t.rang) { t.rang = true; toast('Time is up.'); if (el) render(); return; }
+      if (!t.rang) { t.rang = true; toast('Time is up.'); if (el) safeRender(); return; }
     }
     if (el) { el.textContent = fmtTime(timerLeft()); el.classList.toggle('out', timerLeft() <= 0); }
   }
@@ -775,9 +845,16 @@
     const t = U.timer;
     if (day.ended) {
       const ex = day.executed ? P(day.executed) : null;
-      return `<div><p class="eyebrow">Day ${g.dayNum} is over</p><h2>${ex ? esc(P(g.lastExecuted.pid).name) + ' was executed' : 'No one was executed'}</h2></div>
-        <div class="card">${say(ex ? esc(P(g.lastExecuted.pid).name) + ' has been executed. The day is over. Night falls: everyone, close your eyes.' : 'There is no execution today. Night falls: everyone, close your eyes.')}
-          ${ex && g.lastExecuted.pid !== day.executed ? `<p class="note warn">${esc(ex.name)} was voted out, but the Saboteur died in their place.</p>` : ''}
+      // Who actually died: the executed player, someone in their place, or no one (they were already dead).
+      const diedId = day.execDied !== undefined ? day.execDied : (g.lastExecuted && g.lastExecuted.dayNum === g.dayNum ? g.lastExecuted.pid : day.executed);
+      const died = diedId ? P(diedId) : null;
+      const swapped = ex && died && died.id !== ex.id;
+      const head = !ex ? 'No one was executed' : swapped ? esc(died.name) + ' died in place of ' + esc(ex.name) : esc(ex.name) + ' was executed';
+      const line = !ex ? 'There is no execution today.' : swapped ? esc(ex.name) + ' was to be executed, but ' + esc(died.name) + ' dies in their place.'
+        : died ? esc(ex.name) + ' has been executed and dies.' : esc(ex.name) + ' has been executed. They were already dead, so nothing changes.';
+      return `<div><p class="eyebrow">Day ${g.dayNum} is over</p><h2>${head}</h2></div>
+        <div class="card">${say(line + ' The day is over. Night falls: everyone, close your eyes.')}
+          ${swapped ? `<p class="note warn">${lk(died.name + ' was the ' + cname(died.char) + '.')}</p>` : ''}
           ${todo(aliveN + ' players are alive.')}</div>
         <button class="btn primary block" data-act="start-night">Begin Night ${g.nightNum + 1}</button>
         <button class="btn sm ghost" data-act="ahead-open" data-n="${g.nightNum + 1}">Look ahead: tonight's steps</button>`;
@@ -1044,6 +1121,12 @@
       ${n < E.demonFrom(g) && n > 1 ? '<p class="note warn">House rule: the Demon does not attack on this night.</p>' : ''}
       <div>${body}</div>`);
   }
+  function reportText() {
+    let ua = '';
+    try { ua = navigator.userAgent; } catch (e) { ua = ''; }
+    return JSON.stringify({ app: 'Storyteller\'s Grimoire', version: VERSION, at: new Date().toISOString(), device: ua,
+      screen: window.innerWidth + 'x' + window.innerHeight, faults: errLog, lastSteps: recent.slice(-30), save: S });
+  }
   function sheetMenu() {
     const g = G();
     const playing = g && (g.phase === 'night' || g.phase === 'day');
@@ -1051,12 +1134,13 @@
       <button class="btn block" data-act="undo" ${undoStack.length ? '' : 'disabled'}>Undo the last step</button>
       <button class="btn block" data-act="msg-open">Show a player a written message</button>
       <button class="btn block" data-act="tv-open">Make the sheet for the TV</button>
-      ${g && g.night ? `<button class="btn block" data-act="ahead-open" data-n="${g.nightNum}">Look ahead at tonight</button>` : g && g.day ? `<button class="btn block" data-act="ahead-open" data-n="${g.nightNum + 1}">Look ahead at tonight</button>` : ''}
+      ${!playing ? '' : g.night ? `<button class="btn block" data-act="ahead-open" data-n="${g.nightNum}">Look ahead at tonight</button>` : g.day ? `<button class="btn block" data-act="ahead-open" data-n="${g.nightNum + 1}">Look ahead at tonight</button>` : ''}
       ${playing ? '<button class="btn block" data-act="end-open">End the game and name the winner</button>' : ''}
       ${g ? '<button class="btn block danger" data-act="abandon-ask">Abandon this game and start over</button>' : ''}
       <button class="btn block" data-act="backup-open">Back up or move this game</button>
+      <button class="btn block" data-act="report-open">Report a problem${errLog.length ? ' (' + errLog.length + ' logged)' : ''}</button>
       <claude-share></claude-share></div>
-      <p class="small muted">Your game is saved on this device as you go. Unofficial helper for running Blood on the Clocktower in person; not affiliated with The Pandemonium Institute.</p>`);
+      <p class="small muted">Version ${VERSION}. Your game is saved on this device as you go, and the screen stays awake during a game where the phone allows it. Unofficial helper for running Blood on the Clocktower in person; not affiliated with The Pandemonium Institute.</p>`);
   }
   function sheetCustom(sh) {
     const c = sh.char;
@@ -1074,7 +1158,10 @@
       <div class="btns"><button class="btn primary" data-act="custom-save">Save character</button>${sh.isNew ? '' : '<button class="btn danger" data-act="custom-del">Delete</button>'}</div>`);
   }
   function renderSheet() {
-    const layer = $('#sheet-layer'), sh = U.sheet;
+    const layer = $('#sheet-layer');
+    // A sheet about the game cannot outlive the game.
+    if (U.sheet && !G() && ['menu', 'custom', 'confirm', 'backup', 'report', 'msg'].indexOf(U.sheet.type) < 0) { U.sheet = null; U.nom = null; }
+    const sh = U.sheet;
     if (!sh) { layer.innerHTML = ''; lastSheet = ''; return; }
     const g = G();
     let html = '';
@@ -1092,6 +1179,9 @@
     else if (sh.type === 'slayer') html = sheetSlayer(sh);
     else if (sh.type === 'menu') html = sheetMenu();
     else if (sh.type === 'ahead') html = sheetAhead(sh);
+    else if (sh.type === 'report') html = sheetWrap('Report a problem', `<p class="small muted">${errLog.length ? 'The app logged ' + plural(errLog.length, 'fault') + '. ' : 'No faults have been logged. If something looked wrong anyway, this still helps. '}Copy this report and paste it to whoever looks after the app, with a line about what you saw. It includes the current game, secrets and all.</p>
+        <textarea id="report-out" readonly aria-label="Problem report">${esc(reportText())}</textarea>
+        <div class="btns"><button class="btn primary" data-act="report-copy">Copy the report</button>${errLog.length ? '<button class="btn" data-act="report-clear">Clear the fault log</button>' : ''}</div>`);
     else if (sh.type === 'custom') html = sheetCustom(sh);
     else if (sh.type === 'confirm') html = sheetWrap(sh.title, `<p>${esc(sh.text)}</p><div class="btns"><button class="btn ${sh.danger ? 'danger' : 'primary'}" data-act="${sh.act}">${esc(sh.yes)}</button><button class="btn" data-act="sheet-close">Cancel</button></div>`);
     else if (sh.type === 'end') html = sheetWrap('End the game', `<p>Who won?</p><div class="btns"><button class="btn" data-act="end-set" data-team="good">Good wins</button><button class="btn" data-act="end-set" data-team="evil">Evil wins</button></div>`);
@@ -1204,8 +1294,8 @@
     'ahead-go'(d) { U.sheet = null; mutate(() => { G().night.stepId = d.id; }); $('#main').scrollTop = 0; },
     'tv-open'() { U.sheet = null; U.tv = { mode: G() ? (G().sheetMode === 'full' ? 'full' : 'compact') : 'full' }; render(); renderTv(); },
     'tv-close'() { U.tv = null; renderTv(); },
-    'tv-mode'(d) { U.tv.mode = d.m; if (G()) commit(() => { G().sheetMode = d.m; }); renderTv(); },
-    'tv-shuffle'() { if (G()) { commit(() => E.rollSheetDecoys(G(), rng)); renderTv(); } },
+    'tv-mode'(d) { U.tv.mode = d.m; if (G()) commit(() => { G().sheetMode = d.m; E.prunePicks(G(), rng); }); renderTv(); },
+    'tv-shuffle'() { if (G()) { commit(() => { E.rollSheetDecoys(G(), rng); E.prunePicks(G(), rng); }); renderTv(); } },
     'tv-save'() { saveTv(); },
     'sheet-close'() { U.sheet = null; U.nom = null; render(); },
     'card-close'() { U.card = null; renderCard(); },
@@ -1410,6 +1500,14 @@
     'msg-open'() { U.sheet = { type: 'msg' }; renderSheet(); },
     'msg-show'() { const t = document.getElementById('msg-text').value.trim(); if (!t) { toast('Type a message first.'); return; } U.sheet = null; renderSheet(); showCard({ names: [t] }); },
     'backup-open'() { U.sheet = { type: 'backup' }; renderSheet(); },
+    'report-open'() { U.sheet = { type: 'report' }; renderSheet(); },
+    'report-copy'() {
+      const el = document.getElementById('report-out');
+      el.focus(); el.select();
+      try { navigator.clipboard.writeText(el.value).then(() => toast('Report copied.'), () => toast('Select the text and copy it by hand.')); }
+      catch (e) { toast('Select the text and copy it by hand.'); }
+    },
+    'report-clear'() { errLog = []; try { localStorage.removeItem(KEY + '.errors'); } catch (e) { /* ignore */ } renderSheet(); },
     'backup-copy'() {
       const el = document.getElementById('backup-out');
       el.focus(); el.select();
@@ -1437,13 +1535,48 @@
     const el = ev.target.closest('[data-act]');
     if (!el || el.disabled) {
       if (ev.target.id === 'info-layer') { U.info = null; renderInfo(); }
-      else if (ev.target.id === 'sheet-layer') { U.sheet = null; U.nom = null; render(); }
+      else if (ev.target.id === 'sheet-layer') { U.sheet = null; U.nom = null; safeRender(); }
       return;
     }
-    const fn = A[el.dataset.act];
-    if (fn) fn(el.dataset, el);
+    runAction(el.dataset.act, el.dataset, el);
   });
-  document.addEventListener('input', (ev) => {
+  /* Run one tap. If it faults, put the game back exactly as it was and say so, rather than leave it half-changed. */
+  function runAction(name, d, el) {
+    const fn = A[name];
+    if (!fn) return;
+    recent.push(name + (d.step ? ':' + d.step : '') + (d.id ? ':' + d.id : '') + (d.t ? ':' + d.t : ''));
+    if (recent.length > 40) recent.shift();
+    let before = null;
+    const depth = undoStack.length;
+    try { before = JSON.stringify({ game: S.game, tab: S.ui.tab }); } catch (e) { before = null; }
+    try { fn(d, el); keepAwake(); }
+    catch (err) {
+      noteError('tap ' + name, err);
+      try {
+        if (before) { const prev = JSON.parse(before); S.game = prev.game; S.ui.tab = prev.tab; }
+        if (undoStack.length > depth) undoStack.length = depth;
+        U.sheet = null; U.nom = null; U.card = null; U.info = null; U.tv = null;
+        saveLocal();
+      } catch (e) { /* keep going to the redraw */ }
+      safeRender(); renderInfo(); renderTv();
+      toast('That step hit a problem and was put back. Nothing was lost.');
+    }
+  }
+  const guard = (where, fn) => (ev) => { try { fn(ev); } catch (err) { noteError(where, err); } };
+  /* Keep the screen on while a game is running, where the phone allows it. */
+  let wake = null;
+  function keepAwake() {
+    try {
+      const g = G();
+      if (!('wakeLock' in navigator) || wake || document.visibilityState !== 'visible' || !g || g.phase === 'over') return;
+      navigator.wakeLock.request('screen').then((lock) => {
+        wake = lock;
+        lock.addEventListener('release', () => { wake = null; });
+      }, () => { wake = null; });
+    } catch (e) { wake = null; }
+  }
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') keepAwake(); });
+  document.addEventListener('input', guard('input', (ev) => {
     const el = ev.target, k = el.dataset && el.dataset.in;
     if (!k) return;
     if (k === 'name') { S.setup.names[Number(el.dataset.i)] = el.value; save(); }
@@ -1456,19 +1589,19 @@
       }
     }
     else if (k === 'pnotes') { const p = P(el.dataset.pid); if (p) { p.notes = el.value; save(); } }
-  });
-  document.addEventListener('change', (ev) => {
+  }));
+  document.addEventListener('change', guard('change', (ev) => {
     const el = ev.target, k = el.dataset && el.dataset.change;
     if (!k) return;
     const parts = k.split(':');
     if (parts[0] === 'set-show') mutate(() => { pk(parts[1]).show = el.value; });
     else if (parts[0] === 'set-field') mutate(() => { pk(parts[1])[parts[2]] = el.value; });
-  });
+  }));
   document.addEventListener('keydown', (ev) => {
     if ((ev.key === 'Enter' || ev.key === ' ') && ev.target.getAttribute && ev.target.getAttribute('role') === 'button') { ev.preventDefault(); ev.target.click(); return; }
     if (ev.key === 'Escape' && U.info) { U.info = null; renderInfo(); return; }
     if (ev.key === 'Escape' && U.tv) { U.tv = null; renderTv(); return; }
-    if (ev.key === 'Escape') { if (U.card) { U.card = null; renderCard(); } else if (U.sheet) { U.sheet = null; U.nom = null; render(); } }
+    if (ev.key === 'Escape') { if (U.card) { U.card = null; renderCard(); } else if (U.sheet) { U.sheet = null; U.nom = null; safeRender(); } }
     if (ev.key === 'Enter' && ev.target.dataset && ev.target.dataset.in === 'name') {
       const next = document.getElementById('name-' + (Number(ev.target.dataset.i) + 1));
       if (next) next.focus(); else ev.target.blur();
@@ -1487,8 +1620,10 @@
     let chosen = local;
     if (hotData && hotData.v === 1 && (!local || (hotData.savedAt || 0) > (local.savedAt || 0))) chosen = hotData;
     S = normalize(chosen);
-    U.timer = talkTimer();
-    render();
+    try { U.timer = talkTimer(); } catch (e) { noteError('start', e); }
+    // Ask the browser not to clear saved names and games when it tidies up storage.
+    try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {}); } catch (e) { /* optional */ }
+    safeRender();
     initCloud();
     try { if (window.claude && window.claude.hot && window.claude.hot.snapshot) window.claude.hot.snapshot(() => S); } catch (e) { /* optional */ }
   }
@@ -1509,5 +1644,5 @@
   } catch (e) { /* offline copy is optional */ }
 
   window.__grimoireSheet = (mode) => { const c = document.createElement('canvas'); const info = window.CT_SHEET.draw(c, sheetModel(mode)); return { info: info, url: c.toDataURL('image/png') }; };
-  window.__grimoire = { get S() { return S; }, E: E, render: render, A: A, U: U };
+  window.__grimoire = { get S() { return S; }, E: E, render: render, A: A, U: U, VERSION: VERSION, get errors() { return errLog; } };
 })();

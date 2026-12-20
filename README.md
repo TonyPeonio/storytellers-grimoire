@@ -30,7 +30,29 @@ On an iPhone, open that address in Safari and choose **Share → Add to Home Scr
 | `app.js` | The screens |
 | `style.css` | The look |
 | `sw.js` | Offline copy |
-| `test/` | Rule tests and full-game browser tests (`node test/engine.test.js`; the others need Playwright) |
+| `test/` | Rule tests, scripted screen tests, full random games and a random-tapping stress test |
+
+## Checking for bugs
+
+```bash
+node test/engine.test.js
+```
+
+```bash
+node test/scenarios.js
+```
+
+```bash
+GAMES=44 node test/play.js
+```
+
+```bash
+RUNS=40 STEPS=1500 node test/monkey.js
+```
+
+The first needs only Node. The others need Playwright with Chromium. `play.js` plays whole games through the real screens and flags any character shown that is not on the game's list. `monkey.js` taps at random on every screen and checks after each tap that nothing broke.
+
+If something goes wrong during a real game, the app puts the last step back and logs the fault. **Menu → Report a problem** gives a report to copy.
 
 ## Credits
 
