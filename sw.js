@@ -1,5 +1,5 @@
 /* Keeps a copy of the app so it still opens with no signal. Always prefers the network when there is one. */
-const CACHE = 'grimoire-v2';
+const CACHE = 'grimoire-v3';
 const FILES = ['./', 'index.html', 'style.css', 'data.js', 'engine.js', 'sheet.js', 'app.js', 'manifest.webmanifest', 'icon-180.png', 'icon-512.png'];
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(FILES)).then(() => self.skipWaiting()));

@@ -531,6 +531,101 @@ let passed = 0;
     assert.strictEqual(await page.locator('#tv-layer .tv').count(), 0);
   });
 
+  await test('game list: Dreamer, Undertaker and every picker stay inside the list shown on the TV', async (page) => {
+    await cast(page, ['dreamer', 'imp', 'undertaker', 'poisoner', 'ravenkeeper', 'saint']);
+    const list = await page.g(() => window.__grimoire.E.gameList(window.__grimoire.S.game));
+    assert(list.length < 21, 'compact list in use');
+    const optionIds = (sel) => page.locator(sel + ' option').evaluateAll((els) => els.map((e) => e.value));
+    await page.click2('[data-act="night-goto"][data-id="dreamer"]');
+    for (const name of ['Bram', 'Cleo', 'Dov', 'Esme', 'Finn', 'Bram', 'Cleo']) {
+      await pickName(page, '#main', name);
+      const st = (await state(page)).night.picks.dreamer;
+      assert(list.includes(st.good) && list.includes(st.evil), 'dreamer pair on the list');
+      for (const id of (await optionIds('#dr-good')).concat(await optionIds('#dr-evil'))) assert(list.includes(id), 'dropdown offers ' + id);
+      await page.click2('[data-act="card-two"]');
+      for (const id of await page.locator('#card-layer .tokc').evaluateAll((els) => els.map((e) => e.dataset.char))) assert(list.includes(id), 'card shows ' + id);
+      await page.click2('[data-act="card-close"]');
+    }
+    // the Script tab, night order and guide name only this game's characters
+    const off = await page.g(() => window.__grimoire.E.DATA.CHARACTERS.filter((c) => window.__grimoire.E.gameList(window.__grimoire.S.game).indexOf(c.id) < 0 && c.id !== 'drunk').map((c) => c.name));
+    assert(off.length > 0);
+    await page.click2('[data-act="tab"][data-t="script"]');
+    for (const tab of ['chars', 'night', 'guide']) {
+      await page.click2(`[data-act="script-tab"][data-t="${tab}"]`);
+      const body = await page.locator('#main').evaluate((m) => m.textContent);
+      off.forEach((name) => assert(!new RegExp('(^|[^A-Za-z])' + name + '(?![A-Za-z])').test(body), tab + ' tab names ' + name));
+    }
+    await page.click2('[data-act="script-tab"][data-t="chars"]');
+    assert.strictEqual(await page.locator('#main .char-row').count(), list.length);
+    // a mid-game character change offers only the list
+    await page.click2('[data-act="tab"][data-t="town"]'); await page.locator('.tok').first().click();
+    await page.click2('#sheet-layer [data-act="sheet-char"]');
+    for (const id of await page.locator('#sheet-layer .pk').evaluateAll((els) => els.map((e) => e.dataset.char))) assert(list.includes(id));
+    await page.click2('[data-act="sheet-close"]');
+    // execution, then the Undertaker's dropdown
+    await page.click2('[data-act="tab"][data-t="phase"]');
+    await page.click2('[data-act="night-goto"][data-id="dawn"]'); await page.click2('[data-act="start-day"]');
+    await page.click2('[data-act="timer-toggle"]');
+    await page.click2('[data-act="tab"][data-t="town"]'); await page.locator('.tok', { hasText: 'Finn' }).click(); await page.click2('#sheet-layer [data-act="execute"]');
+    await page.click2('[data-act="win-no"]'); await page.click2('[data-act="start-night"]');
+    assert.strictEqual(await page.g(() => window.__grimoire.U.timer.end), null); // the day timer stops with the day
+    await page.click2('[data-act="night-goto"][data-id="undertaker"]');
+    for (const id of await optionIds('#ut-show')) assert(list.includes(id));
+    // switching to the whole script widens the list everywhere
+    await page.click2('[data-act="menu"]'); await page.click2('[data-act="tv-open"]');
+    await page.click2('[data-act="tv-mode"][data-m="full"]'); await page.click2('[data-act="tv-close"]');
+    assert.strictEqual((await optionIds('#ut-show')).length, 21);
+    await page.reload(); await page.waitForFunction(() => window.__grimoire && window.__grimoire.S);
+    assert.strictEqual((await state(page)).sheetMode, 'full');
+  });
+
+  await test('a game saved before per-game lists existed still loads and plays with the whole script', async (page) => {
+    await cast(page, ['dreamer', 'imp', 'undertaker', 'poisoner', 'ravenkeeper', 'saint']);
+    await page.g(() => { const g = window.__grimoire.S.game; delete g.sheetDecoys; delete g.sheetCore; delete g.sheetMode; delete g.style; delete g.rules; localStorage.setItem('grimoire.v1', JSON.stringify(window.__grimoire.S)); });
+    await page.reload(); await page.waitForFunction(() => window.__grimoire && window.__grimoire.S);
+    const g = await state(page);
+    assert.strictEqual(g.sheetMode, 'full');
+    assert.strictEqual(await page.g(() => window.__grimoire.E.gameList(window.__grimoire.S.game).length), 21);
+    await page.click2('[data-act="night-goto"][data-id="dreamer"]'); await pickName(page, '#main', 'Bram');
+    await page.click2('[data-act="night-goto"][data-id="dawn"]'); await page.click2('[data-act="start-day"]');
+    assert.strictEqual(await page.locator('#timer').innerText(), '5:00');
+  });
+
+  await test('a trimmed script: setup, small-game card, style card, script tabs and guide name only its characters', async (page) => {
+    const cut = ['imp', 'scarletwoman', 'mayor', 'recluse', 'oracle', 'nun'];
+    const names = { imp: 'Imp', scarletwoman: 'Scarlet Woman', mayor: 'Mayor', recluse: 'Recluse', oracle: 'Oracle', nun: 'Nun' };
+    await page.click2('[data-act="edit-script"]');
+    for (const id of cut) await page.click2(`[data-act="toggle-char"][data-id="${id}"]`);
+    const check = async (where) => {
+      const body = await page.g(() => ['#app', '#sheet-layer', '#tv-layer'].map((s) => document.querySelector(s).textContent).join(' '));
+      for (const id of cut) assert(!new RegExp('(^|[^A-Za-z])' + names[id] + '(?![A-Za-z])').test(body), where + ' names ' + names[id]);
+    };
+    await page.click2('[data-act="script-tab"][data-t="night"]'); await check('night order');
+    await page.click2('[data-act="script-tab"][data-t="guide"]'); await check('guide');
+    await page.click2('[data-act="tab"][data-t="setup"]');
+    for (let i = 0; i < 2; i++) await page.click2('[data-act="count"][data-d="-1"]');
+    await page.click2('[data-act="small-set"][data-v="big"]');
+    for (const l of ['short', 'long']) for (const f of ['simple', 'murky']) {
+      await page.click2(`[data-act="style-set"][data-k="length"][data-v="${l}"]`); await page.click2(`[data-act="style-set"][data-k="feel"][data-v="${f}"]`);
+      await check('setup ' + l + ' ' + f);
+    }
+    await page.click2('[data-act="deal"]'); await check('deal');
+    const g = await state(page);
+    g.players.forEach((p) => assert(!cut.includes(p.char)));
+    await page.click2('[data-act="tv-open"]'); await check('tv sheet');
+    await page.click2('[data-act="tv-mode"][data-m="full"]'); await check('tv whole script');
+    assert.strictEqual(await page.g(() => window.__grimoire.E.gameList(window.__grimoire.S.game).length), 15);
+    await page.click2('[data-act="tv-close"]');
+    await page.click2('[data-act="ahead-open"]'); await check('look ahead');
+    // with the script back to full, the balance note is the default again
+    await page.click2('[data-act="sheet-close"]'); await page.click2('[data-act="to-setup"]'); await page.click2('[data-act="edit-script"]');
+    assert.match(await text(page), /cannot fill a game of 13, 14 and 15 players/); // two Minions left
+    for (const id of cut) await page.click2(`[data-act="toggle-char"][data-id="${id}"]`);
+    assert.match(await text(page), /fills every game from 5 to 15 players/);
+    for (const id of ['poisoner', 'witch']) await page.click2(`[data-act="toggle-char"][data-id="${id}"]`);
+    assert.match(await text(page), /cannot fill a game of/);
+  });
+
   await browser.close();
   console.log(errors.length ? 'ERRORS:\n' + errors.join('\n\n') : passed + ' interface scenarios passed');
   process.exit(errors.length ? 1 : 0);

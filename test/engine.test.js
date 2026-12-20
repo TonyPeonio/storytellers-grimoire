@@ -498,4 +498,37 @@ test('reference sheet: everything in play, every bluff, the Drunk\'s false role,
   }
 });
 
+test('the game list: fixed at the first night, and nothing is suggested from outside it', () => {
+  for (let count = 5; count <= 15; count++) for (let seed = 1; seed <= 40; seed++) {
+    const s = E.defaultSetup(); s.count = count;
+    const g = E.newGame(s, E.mulberry32(seed * 57 + count));
+    E.beginFirstNight(g);
+    const list = E.gameList(g), rng = E.mulberry32(seed);
+    g.players.forEach(t => {
+      for (let k = 0; k < 4; k++) {
+        const pair = E.dreamerInfo(g, t.id, rng);
+        assert(list.includes(pair.good) && list.includes(pair.evil), `dreamer decoy off the list: ${pair.good}/${pair.evil}`);
+        assert(E.alignOfChar(g, pair.good) === 'good' && E.alignOfChar(g, pair.evil) === 'evil');
+        assert(pair.good === t.char || pair.evil === t.char);
+      }
+    });
+    // a manual change to the Drunk picks a false role from the list
+    const town = g.players.find(p => E.teamOf(g, p.char) === 'townsfolk');
+    if (list.includes('drunk') && !g.players.some(p => p.char === 'drunk')) {
+      E.setChar(g, town.id, 'drunk', rng);
+      assert(list.includes(town.believes), 'false role off the list');
+    }
+    assert.deepStrictEqual(E.gameList(g).slice().sort(), list.slice().sort(), 'list unchanged by a swap within it');
+  }
+  // characters that change mid-game stay on the list
+  const g = mk(['soldier', 'imp', 'oracle', 'undertaker', 'poisoner', 'scarletwoman', 'nun', 'empath', 'mayor', 'slayer']);
+  const before = E.gameList(g);
+  assert(before.includes('scarletwoman'));
+  E.startDay(g); E.execute(g, byChar(g, 'imp').id);
+  assert(!g.players.some(p => p.char === 'scarletwoman'));
+  assert.deepStrictEqual(E.gameList(g), before);
+  g.sheetMode = 'full';
+  assert.strictEqual(E.gameList(g).length, 21);
+});
+
 console.log(passed + ' engine tests passed');

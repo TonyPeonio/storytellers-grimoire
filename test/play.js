@@ -25,7 +25,8 @@ function rngFrom(seed) { let a = seed >>> 0; return () => { a |= 0; a = (a + 0x6
     const shot = async (name) => { if (!SHOTS) return; shotN++; await page.screenshot({ path: `${out}/p${String(shotN).padStart(3, '0')}-${name}.png` }); };
     const has = (sel) => page.locator(sel).count().then((n) => n > 0);
     const click = async (sel) => { await page.locator(sel).first().click(); };
-    const closeCard = async () => { if (await has('#card-layer [data-act="card-close"]')) { await shot('card'); await click('#card-layer [data-act="card-close"]'); } };
+    let auditFn = async () => {};
+    const closeCard = async () => { if (await has('#card-layer [data-act="card-close"]')) { await auditFn('card'); await shot('card'); await click('#card-layer [data-act="card-close"]'); } };
     const pickRandom = async (scope, n) => {
       for (let k = 0; k < n; k++) {
         const els = page.locator(`${scope} .pk:not([disabled]):not(.on)`);
@@ -50,8 +51,30 @@ function rngFrom(seed) { let a = seed >>> 0; return () => { a |= 0; a = (a + 0x6
     }
     await click('[data-act="begin-night1"]');
 
+    // Every character the app shows, offers or names must be on this game's own list.
+    const audit = async (where) => {
+      const bad = await page.evaluate(() => {
+        const { S, E } = window.__grimoire, g = S.game, D = E.DATA;
+        if (!g) return [];
+        const list = E.gameList(g), out = [];
+        const all = D.CHARACTERS.concat(g.custom || []);
+        document.querySelectorAll('#app [data-char], #sheet-layer [data-char], #card-layer [data-char], #app option, #sheet-layer option').forEach((el) => {
+          const id = el.dataset.char || el.value;
+          if (id && list.indexOf(id) < 0) out.push('offered: ' + id);
+        });
+        const text = ['#app', '#sheet-layer', '#card-layer'].map((s) => document.querySelector(s).textContent).join(' ');
+        all.forEach((c) => {
+          if (list.indexOf(c.id) >= 0 || c.id === 'drunk') return;
+          if (new RegExp('(^|[^A-Za-z])' + c.name + '(?![A-Za-z])').test(text)) out.push('named: ' + c.name);
+        });
+        return out;
+      });
+      if (bad.length) errors.push(`game ${gi} (${count}p) ${where}: off-list characters: ${[...new Set(bad)].join(', ')}`);
+    };
+    auditFn = audit;
     let guard = 0;
     while (guard++ < 400) {
+      await audit('loop ' + guard);
       const st = await page.evaluate(() => { const g = window.__grimoire.S.game; return { phase: g.phase, step: g.night && g.night.stepId, pending: !!g.pendingWin, ended: g.day && g.day.ended, night: g.nightNum }; });
       if (st.phase === 'over') break;
       if (st.pending) {
@@ -73,6 +96,8 @@ function rngFrom(seed) { let a = seed >>> 0; return () => { a |= 0; a = (a + 0x6
           if (!skipSeam) await pickRandom(card, max);
           if (gi < 6) await shot('night-' + st.step + '-picked');
         }
+        await audit('night ' + st.step + ' picked');
+        if (gi % 4 === 0 && await has('#main [data-act="ahead-open"]')) { await click('#main [data-act="ahead-open"]'); await audit('look ahead'); await page.locator('#sheet-layer .seg button').nth(1).click(); await audit('look ahead next'); await click('#sheet-layer [data-act="sheet-close"]'); }
         if (await has(`${card} [data-act="choice-confirm"]:not([disabled])`)) await click(`${card} [data-act="choice-confirm"]`);
         if (await has(`${card} .opt`)) {
           const opts = page.locator(`${card} .opt`);
@@ -155,8 +180,10 @@ function rngFrom(seed) { let a = seed >>> 0; return () => { a |= 0; a = (a + 0x6
     outcomes[end.winner + ' / ' + end.reason.replace(/^[A-Z][a-z]+ (was|is)/, 'X $1').replace(/and [A-Z][a-z]+ is the Mayor/, 'and X is the Mayor')] = (outcomes[end.winner + ' / ' + end.reason.replace(/^[A-Z][a-z]+ (was|is)/, 'X $1').replace(/and [A-Z][a-z]+ is the Mayor/, 'and X is the Mayor')] || 0) + 1;
     if (end.problems.length) errors.push(`game ${gi} (${count}p): ${end.problems.join('; ')}\n  ` + end.log.slice(-12).join('\n  '));
     // check every screen for stray "undefined"
+    for (const st of ['chars', 'night', 'guide']) { await click('[data-act="tab"][data-t="script"]'); await click(`[data-act="script-tab"][data-t="${st}"]`); await audit('script ' + st); }
     for (const t of ['town', 'script', 'log']) {
       await click(`[data-act="tab"][data-t="${t}"]`);
+      await audit('tab ' + t);
       const bad = await page.evaluate(() => /undefined|NaN|\[object/.test(document.body.innerText));
       if (bad) errors.push(`game ${gi}: bad text on ${t} tab`);
     }

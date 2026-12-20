@@ -39,6 +39,8 @@
     s.setup.count = Math.max(D.MIN_PLAYERS, Math.min(D.MAX_PLAYERS, s.setup.count | 0 || 8));
     s.ui = Object.assign({}, f.ui, s.ui || {});
     if (s.game && (!Array.isArray(s.game.players) || !s.game.phase)) s.game = null;
+    // A game dealt before the app kept a per-game character list plays with the whole script.
+    if (s.game && !s.game.sheetDecoys) { s.game.sheetDecoys = []; s.game.sheetMode = 'full'; }
     return s;
   }
 
@@ -180,11 +182,14 @@
   }
   function charSelect(id, value, teams, act) {
     const g = ctx();
-    const ids = (G() ? G().scriptIds : E.scriptIds(S.setup));
-    const by = E.scriptByTeam(g, ids);
+    const by = E.scriptByTeam(g, listIds());
     return `<select id="${id}" data-change="${act}">${teams.map((t) => `<optgroup label="${D.TEAMS[t].plural}">${by[t].map((cid) => `<option value="${esc(cid)}" ${cid === value ? 'selected' : ''}>${esc(cname(cid))}</option>`).join('')}</optgroup>`).join('')}</select>`;
   }
   const ALL_TEAMS = ['townsfolk', 'outsider', 'minion', 'demon'];
+  /* The characters to offer and talk about: the game's own list once one is dealt, else the script being set up. */
+  const listIds = () => (G() ? E.gameList(G()) : E.scriptIds(S.setup));
+  const onList = (id) => listIds().indexOf(id) >= 0;
+  const inPlayNow = (id) => !!G() && G().players.some((p) => p.char === id || (p.char === 'drunk' && p.believes === id));
   function impairTags(p) {
     const g = G(), tags = [];
     if (p.char === 'drunk') tags.push(`<span class="tag warn">${lk('The Drunk, thinks they are the ' + cname(p.believes))}</span>`);
@@ -346,6 +351,11 @@
     const sm = E.cleanSmall(st.small), big = sm.mode === 'big';
     const sw = (k, title, body) => `<div class="char-row"><div class="grow"><span class="t1">${title}</span><p>${linkNames(body)}</p></div>
       <button class="switch ${sm[k] ? 'on' : ''}" data-act="small-set" data-k="${k}" role="switch" aria-checked="${sm[k]}" aria-label="${title}"></button></div>`;
+    const WHY = { nodashii: 'poisons most of a three-Townsfolk town', mayor: 'meets a final three almost at once', scarletwoman: 'rarely has five alive',
+      drunk: 'costs the town a third of its abilities', fanggu: 'takes a Townsfolk out of an already small town', oracle: 'has few dead players to count', saboteur: 'drags a short game out' };
+    const sids = E.scriptIds(st), towards = sids.filter((id) => (C(id).small || 0) >= 1).map(cname), away = sids.filter((id) => WHY[id] && (C(id).small || 0) <= -1);
+    const tuneText = 'The deal leans towards characters that hold up with few players' + (towards.length ? ', such as the ' + listAnd(towards) : '') + '.' +
+      (away.length ? ' It leans away from ones that swing a tiny game: ' + away.map((id) => 'the ' + cname(id) + ' ' + WHY[id]).join('; ') + '.' : '');
     const late = st.count === 6 ? 'At 6 players that makes three days ending in a final three, the same rhythm as a 7-player game.'
       : 'At 5 players the town can skip one execution and still reach a final three on day three.';
     return `<div class="card" id="small-card">
@@ -354,7 +364,7 @@
       ${big ? `<p class="note warn">Three house rules, written for this app and not playtested by the game's makers. Tell the table about the first two before you start. Switch any of them off to taste.</p>
         <div>${sw('meet', '1. The evil team meets', 'On night one the Minion and Demon learn who each other are, and the Demon is shown three characters that are safe to claim. Exactly as in a game of 7 or more.')}
         ${sw('late', '2. The Demon holds off until night 3', 'No one is attacked on night 2, so the town gets one more day and night of information before the killing starts. ' + late)}
-        ${sw('tune', '3. Deal for a small town', 'The deal leans towards characters that hold up with few players, such as the Imp, Empath, Fortune Teller and Dreamer. It leans away from ones that swing a tiny game: the No Dashii poisons most of a three-Townsfolk town, the Mayor meets a final three almost at once, the Scarlet Woman rarely has five alive, and the Drunk costs the town a third of its abilities.')}</div>`
+        ${sw('tune', '3. Deal for a small town', tuneText)}</div>`
       : `<p class="small muted">Big-game feel adds three house rules that make ${st.count} players play more like a full table: the evil team meets, the Demon holds off for a night, and the deal avoids characters that swing a tiny game. Each one is explained and can be switched off.</p>`}
     </div>`;
   }
@@ -612,7 +622,8 @@
       case 'poisoner':
         return `<h2>Poisoner</h2>` + choiceStep(id, p, { ask: 'They point at a player to poison.', verb: 'Poison' });
       case 'nun':
-        return `<h2>Nun</h2>` + choiceStep(id, p, { ask: 'They point at another player to keep safe from the Demon tonight.', verb: 'Protect', exclude: [p.id] });
+        return `<h2>Nun</h2>` + choiceStep(id, p, { ask: 'They point at another player to keep safe from the Demon tonight.', verb: 'Protect', exclude: [p.id],
+          pre: g.nightNum < E.demonFrom(g) ? '<p class="note">House rule: the Demon does not attack tonight, so this choice cannot matter. Wake them anyway to keep the routine.</p>' : '' });
       case 'witch':
         return `<h2>Witch</h2>` + choiceStep(id, p, { ask: 'They point at a player to curse. If that player nominates tomorrow, they die.', verb: 'Curse',
           pre: E.alive(g).length <= 3 ? '<p class="note warn">Only 3 players are alive, so the Witch has lost this ability. You can skip this step.</p>' : '' });
@@ -802,7 +813,7 @@
   // ---------- script ----------
   function nightList(first) {
     const st = S.setup, g = G();
-    const ids = g ? g.scriptIds : E.scriptIds(st);
+    const ids = listIds();
     const custom = g ? g.custom : st.custom;
     const base = first ? D.FIRST_NIGHT : D.OTHER_NIGHTS, out = [];
     base.forEach((id) => {
@@ -820,7 +831,7 @@
   }
   function vScript() {
     const g = G(), st = S.setup, editing = !g;
-    const ids = g ? g.scriptIds : E.scriptIds(st);
+    const ids = listIds();
     const seg = `<div class="seg" role="group" aria-label="Script section">${[['chars', 'Characters'], ['night', 'Night order'], ['guide', 'How to run']].map((x) => `<button class="${U.scriptTab === x[0] ? 'on' : ''}" data-act="script-tab" data-t="${x[0]}">${x[1]}</button>`).join('')}</div>`;
     if (U.scriptTab === 'night') {
       return seg + `<div class="card"><h3>First night</h3>${nightList(true)}</div><div class="card"><h3>Every other night</h3>${nightList(false)}</div>
@@ -838,22 +849,48 @@
           ${editing && c.id.indexOf('x_') === 0 ? `<button class="btn sm" style="margin-top:6px" data-act="custom-edit" data-id="${esc(c.id)}">Edit</button>` : ''}</div>
           ${editing ? `<button class="switch ${ids.indexOf(c.id) >= 0 ? 'on' : ''}" data-act="toggle-char" data-id="${esc(c.id)}" role="switch" aria-checked="${ids.indexOf(c.id) >= 0}" aria-label="${esc(c.name)} on the script"></button>` : ''}</div>`).join('')}</div></div>`;
     }).join('');
-    const intro = editing ? `<div class="card"><h3>Is this script balanced?</h3>
-      <p class="small">Yes, as it stands it fills every game from 5 to 15 players. Two things to know: with 13 or more players all three Minions are always in play, and in 9, 12 and 15 player games a Fang Gu puts all three Outsiders in play, so sharp players can work those out.</p>
-      <p class="small muted">If that bothers you, switch on the two house characters below (a fourth Outsider and a fourth Minion, written for this app and not playtested), or add characters of your own.</p>
-      <button class="btn sm" data-act="custom-new">Add your own character</button></div>`
-      : '<p class="small muted">This page shows nothing secret, so you can hand it to a player. The script is locked while a game is running.</p>';
+    const intro = editing ? balanceCard()
+      : `<p class="small muted">These are the ${ids.length} characters this game is played with: ${g.sheetMode === 'full' ? 'the whole script' : 'everything in play, mixed with some that are not'}. It is the same list as the sheet for the TV, and nothing here is secret, so you can hand it to a player.</p>`;
     return seg + tvBtn + intro + teams + '<p class="small muted">* Not on the first night.</p>';
   }
+  function balanceCard() {
+    const st = S.setup, sids = E.scriptIds(st), by = E.scriptByTeam({ custom: st.custom }, sids);
+    const cannot = [];
+    for (let n = D.MIN_PLAYERS; n <= D.MAX_PLAYERS; n++) if (E.rollBag({ count: n, script: sids, custom: st.custom, rng: E.mulberry32(n) }).error) cannot.push(n);
+    const notes = [];
+    if (by.minion.length === 3) notes.push('with 13 or more players all three Minions are always in play');
+    if (sids.indexOf('fanggu') >= 0 && by.outsider.length === 3) notes.push('in 9, 12 and 15 player games a Fang Gu puts all three Outsiders in play');
+    const houseOff = D.CHARACTERS.filter((c) => c.house && sids.indexOf(c.id) < 0);
+    return `<div class="card"><h3>Is this script balanced?</h3>
+      <p class="small">${cannot.length ? 'Not for every table: it cannot fill a game of ' + listAnd(cannot.map(String)) + ' players. Switch more characters on to fix that.' : 'Yes, as it stands it fills every game from 5 to 15 players.'}${notes.length ? ' ' + linkNames('Worth knowing: ' + notes.join(', and ') + ', so sharp players can work those out.') : ''}</p>
+      <p class="small muted">${houseOff.length ? linkNames('For more variety, switch on the house ' + (houseOff.length > 1 ? 'characters' : 'character') + ' below (' + listAnd(houseOff.map((c) => c.name)) + ', written for this app and not playtested), or add characters of your own.') : 'You can also add characters of your own.'}</p>
+      <button class="btn sm" data-act="custom-new">Add your own character</button></div>`;
+  }
   function guideHtml() {
+    const WATCH = [
+      ['fanggu', 'Fang Gu: the first Outsider it attacks becomes the Demon instead of dying. Wake that player and show them their new role.' + (onList('scarletwoman') ? ' The Scarlet Woman does not take over when this happens.' : '')],
+      ['imp', 'Imp: if it picks itself, a living Minion becomes the Imp. Show that player their new role the same night.'],
+      ['scarletwoman', 'Scarlet Woman: takes over when the Demon dies with 5 or more players alive, counting the Demon.'],
+      ['nun', 'Nun: the first time she is nominated, a Townsfolk nominator is executed on the spot and the day ends. Any other nominator just uses the power up.'],
+      ['witch', 'Witch: a cursed player who nominates dies at once. The nomination still goes to a vote.'],
+      ['mayor', 'Mayor: if the Demon attacks the Mayor you may kill someone else instead. With three alive and no execution, good wins.'],
+      ['recluse', 'Recluse: you may let them read as evil, as a Minion or as the Demon whenever an ability checks.'],
+      ['saint', 'Saint: if the town executes them, evil wins on the spot. The app will ask you to confirm.'],
+      ['ravenkeeper', 'Ravenkeeper: wakes only on the night the Demon kills them, to learn one player\'s character.'],
+      ['plaguecarrier', 'Plague Carrier: when they die, the app poisons their two living neighbours for the next night and day.'],
+      ['saboteur', 'Saboteur: the first time the Demon would be executed, the Saboteur dies in its place.']
+    ];
+    const watch = WATCH.filter((w) => onList(w[0])).map((w) => w[1]);
     const sec = (title, items) => `<details><summary>${title}</summary><div class="stack">${items.map((i) => `<p>${linkNames(i)}</p>`).join('')}</div></details>`;
     return `<div class="card">
       ${sec('Before you start', ['Sit everyone in a circle and enter the names clockwise. Deal the characters, check the deal, then either pass the phone around or tell each player in private.', 'Game style on the setup page tilts the deal. A long game favours protection and survival so fewer players die each day; a short one favours extra deaths and decisive answers. Simple suits new players; murky adds false information.', 'Explain the aim: the good team wins by executing the Demon. The evil team wins when only two players are left alive.', 'You are neutral. Your job is a close, exciting game, so use your judgement whenever the app offers a choice.'])}
       ${sec('Games of 5 or 6', ['By the standard rules the Minion and Demon are not told who each other are, there are no Demon bluffs, and the game is usually settled on day two.', 'Big-game feel on the setup page adds three house rules: the evil team meets on night one, the Demon holds off until night 3, and the deal avoids characters that swing a tiny game. The app follows whichever of them you leave switched on.'])}
       ${sec('Running a night', ['Everyone closes their eyes. Follow the night tab from top to bottom. Tap a player to wake them, and communicate silently: they point, you nod, shake your head, hold up fingers or show a card on the phone.', 'The app shows the true answer for every piece of information. When a player is drunk or poisoned it warns you, and you decide what false thing to show.', 'At dawn, announce who died and nothing more.', 'Use Look ahead on the night or day tab to read the whole night in order without moving from the step you are on.'])}
       ${sec('Running a day', ['Players talk freely, in public or in whispers. Dead players keep talking but lose their ability.', 'Call everyone back and open nominations. Each living player may nominate once per day; each player may be nominated once per day.', 'For each nomination, count raised hands clockwise. Dead players have one vote for the rest of the game.', 'A vote needs at least half of the living players. The highest such vote of the day is executed; a tie for highest means nobody is. One execution per day at most, then night falls.'])}
-      ${sec('Drunk and poisoned players', ['Their ability does not work, but they must not find out. Wake them as usual. Information you give them can be false; choices they make have no effect.', 'The Drunk is told they are a Townsfolk. Only you know better. The app wakes them for that character\'s steps.', 'The No Dashii poisons the nearest Townsfolk on each side, skipping Outsiders and Minions. The app tracks this for you.'])}
-      ${sec('Characters to watch on this script', ['Fang Gu: the first Outsider it attacks becomes the Demon instead of dying. Wake that player and show them their new role. The Scarlet Woman does not take over when this happens.', 'Imp: if it picks itself, a living Minion becomes the Imp. Show that player their new role the same night.', 'Scarlet Woman: takes over when the Demon dies with 5 or more players alive, counting the Demon.', 'Nun: the first time she is nominated, a Townsfolk nominator is executed on the spot and the day ends. Any other nominator just uses the power up.', 'Witch: a cursed player who nominates dies at once. The nomination still goes to a vote.', 'Mayor: if the Demon attacks the Mayor you may kill someone else instead. With three alive and no execution, good wins.', 'Recluse: you may let them read as evil, as a Minion or as the Demon whenever an ability checks.'])}
+      ${sec('Drunk and poisoned players', ['Their ability does not work, but they must not find out. Wake them as usual. Information you give them can be false; choices they make have no effect.']
+        .concat(onList('drunk') ? ['The Drunk is told they are a Townsfolk. Only you know better. The app wakes them for that character\'s steps.'] : [])
+        .concat(onList('nodashii') ? ['The No Dashii poisons the nearest Townsfolk on each side, skipping Outsiders and Minions. The app tracks this for you.'] : []))}
+      ${watch.length ? sec('Characters to watch in this ' + (G() ? 'game' : 'script'), watch) : ''}
       ${sec('Fixing mistakes', ['The arrow at the top undoes your last step, including kills and votes.', 'Tap any token on the Town tab to mark a death by hand, bring someone back, add or clear reminders, or change a character.', 'If you gave wrong information by accident, let it stand or quietly correct it at night. Never reveal hidden information to fix an error.'])}
     </div>
     <p class="small muted">An unofficial helper for running the social deduction game Blood on the Clocktower in person. It is not made or endorsed by the game's publisher, The Pandemonium Institute. You still need the game itself to play.</p>`;
@@ -875,7 +912,7 @@
     return `<div class="sheet" role="dialog" aria-modal="true" aria-label="${esc(title)}"><div class="sheet-head"><h3>${esc(title)}</h3><button class="icon-btn" data-act="sheet-close" aria-label="Close">✕</button></div><div class="sheet-body">${body}</div></div>`;
   }
   function charChoices(act, extra, filter) {
-    const g = ctx(), ids = G() ? G().scriptIds : E.scriptIds(S.setup), by = E.scriptByTeam(g, ids);
+    const g = ctx(), ids = G() && G().phase === 'review' ? G().scriptIds : listIds(), by = E.scriptByTeam(g, ids);
     const playing = G() ? G().players.map((p) => p.char) : [];
     return ALL_TEAMS.map((t) => {
       const list = by[t].filter((id) => !filter || filter(id, t));
@@ -1042,12 +1079,12 @@
     const g = G();
     let html = '';
     if (sh.type === 'player') html = sheetPlayer(sh);
-    else if (sh.type === 'char') html = sheetWrap('Character for ' + P(sh.pid).name, charChoices('char-set', `data-pid="${sh.pid}"`));
+    else if (sh.type === 'char') html = sheetWrap('Character for ' + P(sh.pid).name, (g.phase === 'review' ? '' : '<p class="small muted">Only characters on this game\'s list are offered, so nothing new appears mid-game.</p>') + charChoices('char-set', `data-pid="${sh.pid}"`));
     else if (sh.type === 'believes') html = sheetWrap('The Drunk thinks they are…', `<p class="small muted">Choose a Townsfolk that is not in play.</p>` + charChoices('believes-set', `data-pid="${sh.pid}"`, (id, t) => t === 'townsfolk' && !g.players.some((p) => p.char === id)));
     else if (sh.type === 'bluff') html = sheetWrap('Choose a bluff', charChoices('bluff-set', `data-i="${sh.i}"`, (id, t) => (t === 'townsfolk' || t === 'outsider') && !g.players.some((p) => p.char === id) && g.bluffs.indexOf(id) < 0));
     else if (sh.type === 'herring') html = sheetWrap('Red herring', `<p class="small muted">One good player who reads as a Demon to the Fortune Teller.</p><div class="picks">${g.players.map((p, i) => `<button class="pk ${E.hasMark(p, 'redherring') ? 'on' : ''}" data-act="herring-set" data-pid="${p.id}" ${p.align === 'good' ? '' : 'disabled'}><span class="s">${i + 1}</span><span class="n">${esc(p.name)}</span></button>`).join('')}</div>`);
     else if (sh.type === 'reminder') html = sheetWrap('Reminder for ' + P(sh.pid).name, `<div class="stack">
-        ${[['poisoned', 'Poisoned', 'Ability stops working'], ['drunk', 'Drunk', 'Ability stops working'], ['protected', 'Safe from the Demon', 'Clears at dawn'], ['cursed', 'Witch-cursed', 'Dies if they nominate'], ['redherring', 'Red herring', 'Reads as a Demon to the Fortune Teller']].map((r) => `<button class="btn block col" data-act="rem-add" data-pid="${sh.pid}" data-kind="${r[0]}" data-text="${r[1]}">${r[1]}<span class="sub">${r[2]}</span></button>`).join('')}</div>
+        ${[['poisoned', 'Poisoned', 'Ability stops working'], ['drunk', 'Drunk', 'Ability stops working'], ['protected', 'Safe from the Demon', 'Clears at dawn'], ['cursed', 'Witch-cursed', 'Dies if they nominate', 'witch'], ['redherring', 'Red herring', 'Reads as a Demon to the Fortune Teller', 'fortuneteller']].filter((r) => !r[3] || inPlayNow(r[3])).map((r) => `<button class="btn block col" data-act="rem-add" data-pid="${sh.pid}" data-kind="${r[0]}" data-text="${r[1]}">${r[1]}<span class="sub">${r[2]}</span></button>`).join('')}</div>
         <label class="field" for="rem-text">Or write your own<input type="text" id="rem-text" maxlength="30" placeholder="e.g. Claimed Empath" autocomplete="off"></label>
         <button class="btn block" data-act="rem-add-custom" data-pid="${sh.pid}">Add this note</button>
         <p class="small muted">Reminders you add by hand stay until you remove them.</p>`);
@@ -1085,7 +1122,6 @@
   function showCard(card) { U.card = card; renderCard(); }
   function sheetModel(mode) {
     const g = G(), count = g ? g.count : S.setup.count, dist = D.DIST[count];
-    if (g && !g.sheetDecoys) E.rollSheetDecoys(g, rng);
     const ids = g ? E.sheetIds(g, mode) : E.scriptIds(S.setup);
     const rules = (g ? E.houseRules(g) : []).map((r) => 'House rule: ' + r);
     return {
@@ -1108,7 +1144,7 @@
         <p class="small muted">A picture listing ${model.count} characters and what they do. It never shows who is who, so it is safe for every player to see.</p>
         <div class="tv-frame"><img id="tv-img" alt="Reference sheet listing ${model.count} characters and their abilities" hidden><p id="tv-wait" class="muted small">Drawing the sheet…</p></div>
         ${g ? `<div class="seg" role="group" aria-label="What to include"><button class="${tv.mode === 'compact' ? 'on' : ''}" data-act="tv-mode" data-m="compact" aria-pressed="${tv.mode === 'compact'}">In play, plus decoys</button><button class="${tv.mode === 'full' ? 'on' : ''}" data-act="tv-mode" data-m="full" aria-pressed="${tv.mode === 'full'}">Whole script</button></div>
-        <p class="small muted">${tv.mode === 'compact' ? 'Shows every character in play, the Demon\'s bluffs, the Drunk\'s false character and a few more that are not in play, all mixed in script order.' : 'Shows every character on the script.'}</p>` : '<p class="small muted">No game is dealt yet, so this shows the whole script. Open it again after the deal for a sheet built around tonight\'s game.</p>'}
+        <p class="small muted">${tv.mode === 'compact' ? 'Shows every character in play' + (E.evilMeets(g) ? ', the Demon\'s bluffs' : '') + (g.players.some((p) => p.char === 'drunk') ? ', the Drunk\'s false character' : '') + ' and a few more that are not in play, all mixed in script order.' : 'Shows every character on the script.'} This is the game\'s list: the app only ever suggests or shows characters from it.${g.phase === 'night' || g.phase === 'day' ? ' If you change it now, put the new picture up.' : ''}</p>` : '<p class="small muted">No game is dealt yet, so this shows the whole script. Open it again after the deal for a sheet built around tonight\'s game.</p>'}
         <div class="btns"><button class="btn primary" data-act="tv-save">Save or share the picture</button>${g && tv.mode === 'compact' ? '<button class="btn" data-act="tv-shuffle">Pick different decoys</button>' : ''}</div>
         <p class="small muted">To put it on the TV from an iPhone: save it to Photos, open it there, and use AirPlay or Screen Mirroring. You can also touch and hold the picture to save or copy it.</p>
       </div></div>`;
@@ -1166,10 +1202,10 @@
     menu() { U.sheet = { type: 'menu' }; renderSheet(); },
     'ahead-open'(d) { U.sheet = { type: 'ahead', n: Number(d.n) || 1 }; renderSheet(); },
     'ahead-go'(d) { U.sheet = null; mutate(() => { G().night.stepId = d.id; }); $('#main').scrollTop = 0; },
-    'tv-open'() { U.sheet = null; U.tv = { mode: G() ? 'compact' : 'full' }; render(); renderTv(); },
+    'tv-open'() { U.sheet = null; U.tv = { mode: G() ? (G().sheetMode === 'full' ? 'full' : 'compact') : 'full' }; render(); renderTv(); },
     'tv-close'() { U.tv = null; renderTv(); },
-    'tv-mode'(d) { U.tv.mode = d.m; renderTv(); },
-    'tv-shuffle'() { if (G()) { E.rollSheetDecoys(G(), rng); save(); renderTv(); } },
+    'tv-mode'(d) { U.tv.mode = d.m; if (G()) commit(() => { G().sheetMode = d.m; }); renderTv(); },
+    'tv-shuffle'() { if (G()) { commit(() => E.rollSheetDecoys(G(), rng)); renderTv(); } },
     'tv-save'() { saveTv(); },
     'sheet-close'() { U.sheet = null; U.nom = null; render(); },
     'card-close'() { U.card = null; renderCard(); },
@@ -1276,7 +1312,7 @@
     'night-prev'() { mutate(() => { const prev = E.prevStep(G()); if (prev) G().night.stepId = prev; }); $('#main').scrollTop = 0; },
     'night-goto'(d) { mutate(() => { G().night.stepId = d.id; }); $('#main').scrollTop = 0; },
     'start-day'() { commit(() => { const g = G(); g.night.done.dawn = true; E.startDay(g); }); U.timer = talkTimer(); render(); $('#main').scrollTop = 0; },
-    'start-night'() { commit(() => E.startNight(G())); $('#main').scrollTop = 0; },
+    'start-night'() { U.timer.end = null; commit(() => E.startNight(G())); $('#main').scrollTop = 0; },
     pick(d) {
       mutate(() => {
         const st = pk(d.step), max = Number(d.max) || 1, i = st.sel.indexOf(d.pid);
@@ -1356,8 +1392,8 @@
     'vote-toggle'(d) { const v = U.nom.voters, i = v.indexOf(d.pid); if (i >= 0) v.splice(i, 1); else v.push(d.pid); renderSheet(); },
     'vote-lock'() { commit(() => { E.recordVote(G(), U.nom.nomId, U.nom.voters); U.nom.step = 'result'; }); },
     'nom-cancel'() { commit(() => { E.cancelNomination(G(), U.nom.nomId); E.log(G(), 'The nomination is withdrawn.'); U.sheet = null; U.nom = null; }); },
-    'exec-block'() { commit(() => E.execute(G(), G().day.block.pid)); $('#main').scrollTop = 0; },
-    'no-exec'() { commit(() => E.noExecution(G())); $('#main').scrollTop = 0; },
+    'exec-block'() { U.timer.end = null; commit(() => E.execute(G(), G().day.block.pid)); $('#main').scrollTop = 0; },
+    'no-exec'() { U.timer.end = null; commit(() => E.noExecution(G())); $('#main').scrollTop = 0; },
     'slayer-open'(d) { U.sheet = { type: 'slayer', pid: d.pid, target: null }; renderSheet(); },
     'slayer-target'(d) { U.sheet.target = d.pid; renderSheet(); },
     'slayer-fire'(d) { const sh = U.sheet; commit(() => { E.slayerShot(G(), sh.pid, sh.target, d.dies === '1'); U.sheet = null; }); },

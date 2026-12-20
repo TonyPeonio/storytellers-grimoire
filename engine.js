@@ -247,10 +247,16 @@
   }
   /* Character ids for the sheet, in script order. 'full' is the whole script; 'compact' is those in play plus decoys. */
   function sheetIds(game, mode) {
-    var want = mode === 'full' ? game.scriptIds.concat(sheetMust(game)) : sheetMust(game).concat(game.sheetDecoys || []);
+    var want = mode === 'full' ? game.scriptIds.concat(sheetMust(game))
+      : (game.sheetCore || []).concat(sheetMust(game), game.sheetDecoys || []);
     var order = D.CHARACTERS.map(function (c) { return c.id; }).concat((game.custom || []).map(function (c) { return c.id; }));
     return order.filter(function (id) { return want.indexOf(id) >= 0; });
   }
+
+  /* The characters this game is played with: what the table has been shown, and the only ones the app
+     should ever suggest, show or talk about during the game. Fixed once the first night begins. */
+  function gameList(game) { return sheetIds(game, game.sheetMode === 'full' ? 'full' : 'compact'); }
+  function freezeList(game) { game.sheetCore = sheetMust(game); }
 
   function setChar(game, pid, charId, rng) {
     var p = P(game, pid);
@@ -259,7 +265,7 @@
     if (game.phase === 'review') tidySetup(game, rng);
     else if (charId === 'drunk' && !p.believes) {
       var playing = inPlay(game);
-      var free = scriptByTeam(game, game.scriptIds).townsfolk.filter(function (id) { return playing.indexOf(id) < 0; });
+      var free = scriptByTeam(game, gameList(game)).townsfolk.filter(function (id) { return playing.indexOf(id) < 0; });
       p.believes = free.length ? pick(free, rng) : null;
     }
   }
@@ -374,7 +380,7 @@
     return { same: a.align === b.align, notes: notes };
   }
   function dreamerInfo(game, targetId, rng) {
-    var t = P(game, targetId), by = scriptByTeam(game, game.scriptIds);
+    var t = P(game, targetId), by = scriptByTeam(game, gameList(game));
     var goods = by.townsfolk.concat(by.outsider), evils = by.minion.concat(by.demon);
     var isGood = alignOfChar(game, t.char) === 'good';
     var other = (isGood ? evils : goods).filter(function (id) { return id !== 'dreamer'; });
@@ -397,6 +403,8 @@
   // ---------- phases ----------
   function beginFirstNight(game) {
     game.revealed = true;
+    if (!game.sheetDecoys) game.sheetDecoys = [];
+    freezeList(game);
     startNight(game);
   }
   function startNight(game) {
@@ -547,15 +555,16 @@
         });
         if (!minions.length) opts.push({ key: 'kill', label: d.name + ' dies', detail: 'No Minion is alive to become the Imp, so good wins.' });
       } else {
-        opts.push(kill(d.name + ' chose themself. Only the Imp passes the role on.'));
+        opts.push(kill(d.name + ' chose themself, so they die. The ' + chName(game, d.char) + ' does not pass the role on.'));
       }
     } else if (hasMark(t, 'protected')) {
-      opts.push(none(t.name + ' is protected by the Nun tonight.'));
+      var guard = t.reminders.filter(function (r) { return r.kind === 'protected'; })[0];
+      opts.push(none(t.name + (guard && guard.src === 'nun' ? ' is protected by the Nun tonight.' : ' is marked safe from the Demon tonight.')));
     } else if (t.char === 'soldier' && !impaired(game, t)) {
       opts.push(none(t.name + ' is the Soldier and is safe from the Demon.'));
     } else if (d.char === 'fanggu' && !game.flags.fangJumped && teamOf(game, t.char) === 'outsider') {
       opts.push({ key: 'jump', label: t.name + ' becomes an evil Fang Gu and ' + d.name + ' dies',
-        detail: t.name + ' is an Outsider (' + chName(game, t.char) + '), the first one this Fang Gu has attacked. The Scarlet Woman does not take over in this case.' });
+        detail: t.name + ' is an Outsider (' + chName(game, t.char) + '), the first one this Fang Gu has attacked.' + (game.players.some(function (q) { return q.alive && q.char === 'scarletwoman'; }) ? ' The Scarlet Woman does not take over in this case.' : '') });
       if (t.char === 'recluse') opts.push(kill('The Recluse may register as a Minion or Demon instead of an Outsider. If you rule that way, they simply die.'));
     } else if (t.char === 'mayor' && !impaired(game, t)) {
       opts.push(kill('The Mayor can die as normal.'));
@@ -751,7 +760,7 @@
     ch: ch, chName: chName, teamOf: teamOf, alignOfChar: alignOfChar, scriptByTeam: scriptByTeam,
     weightedSample: weightedSample, cleanStyle: cleanStyle, styleWeight: styleWeight, estimate: estimate,
     cleanSmall: cleanSmall, rulesFor: rulesFor, evilMeets: evilMeets, demonFrom: demonFrom, houseRules: houseRules,
-    sheetMust: sheetMust, rollSheetDecoys: rollSheetDecoys, sheetIds: sheetIds,
+    sheetMust: sheetMust, rollSheetDecoys: rollSheetDecoys, sheetIds: sheetIds, gameList: gameList, freezeList: freezeList,
     nightOrderFor: nightOrderFor, appliesOn: appliesOn, stepActors: stepActors, previewNight: previewNight,
     defaultSetup: defaultSetup, scriptIds: scriptIds, rollBag: rollBag, newGame: newGame, rerollAll: rerollAll,
     reshuffleSeats: reshuffleSeats, tidySetup: tidySetup, setChar: setChar, expectedCounts: expectedCounts,
