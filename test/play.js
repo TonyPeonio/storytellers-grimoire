@@ -1,0 +1,168 @@
+// Plays whole games through the real interface with random choices, at every player count.
+const { chromium } = require('playwright');
+const path = require('path');
+const out = process.env.OUT || '/tmp/claude-0/s/985934599581/scratchpad/shots';
+require('fs').mkdirSync(out, { recursive: true });
+const GAMES = Number(process.env.GAMES || 44);
+const SHOTS = process.env.SHOTS === '1';
+
+function rngFrom(seed) { let a = seed >>> 0; return () => { a |= 0; a = (a + 0x6D2B79F5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
+
+(async () => {
+  const browser = await chromium.launch();
+  const errors = [];
+  const seenSteps = new Set(), seenOpts = new Set(), outcomes = {};
+  let shotN = 0;
+  for (let gi = 0; gi < GAMES; gi++) {
+    const count = 5 + (gi % 11);
+    const rnd = rngFrom(1000 + gi * 77);
+    const ctx = await browser.newContext({ viewport: { width: 390, height: 760 }, deviceScaleFactor: 1, hasTouch: true, isMobile: true });
+    const page = await ctx.newPage();
+    page.on('pageerror', (e) => errors.push(`game ${gi} (${count}p) PAGEERROR ${e.message}\n${e.stack}`));
+    page.on('console', (m) => { if (m.type() === 'error') errors.push(`game ${gi} CONSOLE ${m.text()}`); });
+    await page.goto('file://' + path.resolve(__dirname, '../index.html'));
+    await page.waitForFunction(() => window.__grimoire && window.__grimoire.S);
+    const shot = async (name) => { if (!SHOTS) return; shotN++; await page.screenshot({ path: `${out}/p${String(shotN).padStart(3, '0')}-${name}.png` }); };
+    const has = (sel) => page.locator(sel).count().then((n) => n > 0);
+    const click = async (sel) => { await page.locator(sel).first().click(); };
+    const closeCard = async () => { if (await has('#card-layer [data-act="card-close"]')) { await shot('card'); await click('#card-layer [data-act="card-close"]'); } };
+    const pickRandom = async (scope, n) => {
+      for (let k = 0; k < n; k++) {
+        const els = page.locator(`${scope} .pk:not([disabled]):not(.on)`);
+        const c = await els.count();
+        if (!c) return;
+        await els.nth(Math.floor(rnd() * c)).click();
+      }
+    };
+    // setup: set the count
+    let cur = await page.evaluate(() => window.__grimoire.S.setup.count);
+    while (cur !== count) { await click(`[data-act="count"][data-d="${cur < count ? 1 : -1}"]`); cur += cur < count ? 1 : -1; }
+    if (gi % 4 === 1) { await click('[data-act="edit-script"]'); await click('[data-act="toggle-char"][data-id="plaguecarrier"]'); await click('[data-act="toggle-char"][data-id="saboteur"]'); await click('[data-act="tab"][data-t="setup"]'); }
+    await click('[data-act="deal"]');
+    if (gi === 0) await shot('deal');
+    if (gi % 3 === 0) { await click('[data-act="reroll"]'); await click('[data-act="reseat"]'); }
+    if (gi % 5 === 0) {
+      await click('[data-act="start-reveal"]');
+      for (let i = 0; i < count; i++) { await click('[data-act="reveal-show"]'); await click('[data-act="reveal-hide"]'); }
+    }
+    await click('[data-act="begin-night1"]');
+
+    let guard = 0;
+    while (guard++ < 400) {
+      const st = await page.evaluate(() => { const g = window.__grimoire.S.game; return { phase: g.phase, step: g.night && g.night.stepId, pending: !!g.pendingWin, ended: g.day && g.day.ended, night: g.nightNum }; });
+      if (st.phase === 'over') break;
+      if (st.pending) {
+        if (rnd() < 0.9) { await click('[data-act="win-yes"]'); continue; }
+        await click('[data-act="win-no"]');
+        // keep playing would loop forever if the demon is dead; end by hand
+        await click('[data-act="menu"]'); await click('[data-act="end-open"]'); await click('[data-act="end-set"]');
+        continue;
+      }
+      if (st.phase === 'night') {
+        seenSteps.add(st.step);
+        const card = '#main .card';
+        if (gi < 3) await shot('night-' + st.step);
+        // selections
+        const grid = page.locator(`${card} .picks`).first();
+        if (await grid.count()) {
+          const max = Number(await page.locator(`${card} .pk`).first().getAttribute('data-max')) || 1;
+          const skipSeam = st.step === 'seamstress' && rnd() < 0.5;
+          if (!skipSeam) await pickRandom(card, max);
+          if (gi < 6) await shot('night-' + st.step + '-picked');
+        }
+        if (await has(`${card} [data-act="choice-confirm"]:not([disabled])`)) await click(`${card} [data-act="choice-confirm"]`);
+        if (await has(`${card} .opt`)) {
+          const opts = page.locator(`${card} .opt`);
+          const c = await opts.count();
+          const idx = rnd() < 0.75 ? 0 : Math.floor(rnd() * c);
+          const label = await opts.nth(idx).innerText();
+          seenOpts.add(label.replace(/\n.*/s, '').replace(/^[A-Z ]+\n/, '').slice(0, 40));
+          await opts.nth(idx).click();
+          if (await has(`${card} [data-act="bounce-confirm"]`)) { await page.locator(`${card} .picks`).nth(1).locator('.pk:not([disabled])').first().click(); await click(`${card} [data-act="bounce-confirm"]`); seenOpts.add('BOUNCE'); }
+          if (gi < 6) await shot('night-' + st.step + '-killed');
+        }
+        for (const a of ['card-num', 'card-char', 'card-two', 'card-demon', 'card-minions', 'card-bluffs']) {
+          if (await has(`${card} [data-act="${a}"]`)) { await click(`${card} [data-act="${a}"]`); await closeCard(); }
+        }
+        if (await has(`${card} [data-act="num"]`) && rnd() < 0.3) await click(`${card} [data-act="num"][data-d="1"]`);
+        if (await has(`${card} [data-act="card-yn"]`)) { await page.locator(`${card} [data-act="card-yn"]`).nth(rnd() < 0.5 ? 0 : 1).click(); await closeCard(); }
+        if (await has(`${card} [data-act="seam"]`)) { await page.locator(`${card} [data-act="seam"]`).nth(rnd() < 0.5 ? 0 : 1).click(); await closeCard(); }
+        while (await has(`${card} [data-act="card-youare"]`)) { await click(`${card} [data-act="card-youare"]`); await closeCard(); await click(`${card} [data-act="told"]`); seenOpts.add('TOLD'); }
+        if (await has('[data-act="start-day"]')) await click('[data-act="start-day"]');
+        else await click('[data-act="night-next"]');
+        continue;
+      }
+      if (st.phase === 'day') {
+        if (st.ended) { await click('[data-act="start-night"]'); continue; }
+        if (gi < 2) await shot('day');
+        // maybe a slayer shot or artist question
+        if (await has('[data-act="slayer-open"]') && rnd() < 0.5) {
+          await click('[data-act="slayer-open"]'); await pickRandom('#sheet-layer', 1);
+          if (gi < 8) await shot('slayer');
+          await page.locator('#sheet-layer [data-act="slayer-fire"]').nth(rnd() < 0.8 ? ((await page.locator('#sheet-layer [data-act="slayer-fire"].primary').getAttribute('data-dies')) === '1' ? 0 : 1) : 0).click();
+          continue;
+        }
+        if (await has('[data-act="artist-used"]') && rnd() < 0.5) await click('[data-act="artist-used"]');
+        const noms = 1 + Math.floor(rnd() * 3);
+        for (let k = 0; k < noms; k++) {
+          const s2 = await page.evaluate(() => { const g = window.__grimoire.S.game; return { ended: g.phase !== 'day' || g.day.ended, pending: !!g.pendingWin }; });
+          if (s2.ended || s2.pending) break;
+          await click('[data-act="nom-open"]');
+          if (!(await has('#sheet-layer .pk:not([disabled])'))) { await click('[data-act="sheet-close"]'); break; }
+          await pickRandom('#sheet-layer', 1);
+          if (!(await has('#sheet-layer .pk:not([disabled])'))) { await click('[data-act="sheet-close"]'); break; }
+          await pickRandom('#sheet-layer', 1);
+          let tg = 0;
+          while (await has('#sheet-layer [data-act="trig-no"]') && tg++ < 5) {
+            if (gi < 20) await shot('trigger');
+            seenOpts.add('TRIGGER:' + (await page.locator('#sheet-layer h3').innerText()));
+            if (await has('#sheet-layer [data-act="trig-yes"]') && rnd() < 0.85) await click('#sheet-layer [data-act="trig-yes"]');
+            else await click('#sheet-layer [data-act="trig-no"]');
+          }
+          if (!(await has('#sheet-layer [data-act="vote-lock"]'))) continue; // nun execution closed the sheet
+          const voters = page.locator('#sheet-layer .pk:not([disabled])');
+          const vc = await voters.count();
+          for (let v = 0; v < vc; v++) if (rnd() < 0.55) await voters.nth(v).click();
+          if (gi < 2 && k === 0) await shot('vote');
+          if (rnd() < 0.08) { await click('[data-act="nom-cancel"]'); continue; }
+          await click('[data-act="vote-lock"]');
+          if (gi < 2 && k === 0) await shot('vote-result');
+          await click('#sheet-layer [data-act="sheet-close"]');
+        }
+        const s3 = await page.evaluate(() => { const g = window.__grimoire.S.game; return { ended: g.phase !== 'day' || g.day.ended, pending: !!g.pendingWin }; });
+        if (s3.ended || s3.pending) continue;
+        if (await has('[data-act="exec-block"]') && rnd() < 0.9) await click('[data-act="exec-block"]');
+        else await click('[data-act="no-exec"]');
+        continue;
+      }
+      throw new Error('unexpected phase ' + st.phase);
+    }
+    const end = await page.evaluate(() => {
+      const g = window.__grimoire.S.game, E = window.__grimoire.E;
+      const problems = [];
+      const livingDemons = g.players.filter((p) => p.alive && E.teamOf(g, p.char) === 'demon').length;
+      if (livingDemons > 1) problems.push('more than one living demon');
+      if (g.phase !== 'over') problems.push('game did not finish, phase ' + g.phase + ' night ' + g.nightNum);
+      g.players.forEach((p) => { if (!E.ch(g, p.char)) problems.push('bad char ' + p.char); });
+      const text = document.body.innerText;
+      if (/undefined|NaN|\[object/.test(text)) problems.push('bad text on result screen');
+      return { winner: g.winner, reason: g.winReason, nights: g.nightNum, problems, log: g.log.map((l) => l.when + ': ' + l.text) };
+    });
+    if (gi === 0) await shot('over');
+    outcomes[end.winner + ' / ' + end.reason.replace(/^[A-Z][a-z]+ (was|is)/, 'X $1').replace(/and [A-Z][a-z]+ is the Mayor/, 'and X is the Mayor')] = (outcomes[end.winner + ' / ' + end.reason.replace(/^[A-Z][a-z]+ (was|is)/, 'X $1').replace(/and [A-Z][a-z]+ is the Mayor/, 'and X is the Mayor')] || 0) + 1;
+    if (end.problems.length) errors.push(`game ${gi} (${count}p): ${end.problems.join('; ')}\n  ` + end.log.slice(-12).join('\n  '));
+    // check every screen for stray "undefined"
+    for (const t of ['town', 'script', 'log']) {
+      await click(`[data-act="tab"][data-t="${t}"]`);
+      const bad = await page.evaluate(() => /undefined|NaN|\[object/.test(document.body.innerText));
+      if (bad) errors.push(`game ${gi}: bad text on ${t} tab`);
+    }
+    await ctx.close();
+  }
+  await browser.close();
+  console.log('steps seen:', [...seenSteps].sort().join(', '));
+  console.log('outcomes seen:', [...seenOpts].sort().join(' | '));
+  console.log('endings:', JSON.stringify(outcomes, null, 1));
+  console.log(errors.length ? 'ERRORS:\n' + errors.join('\n') : `no errors in ${GAMES} games`);
+  process.exit(errors.length ? 1 : 0);
+})();

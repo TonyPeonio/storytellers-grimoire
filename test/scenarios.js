@@ -1,0 +1,416 @@
+// Scripted checks of specific interface flows.
+const { chromium } = require('playwright');
+const path = require('path');
+const assert = require('assert');
+const out = '/tmp/claude-0/s/985934599581/scratchpad/shots';
+const url = 'file://' + path.resolve(__dirname, '../index.html');
+let passed = 0;
+
+(async () => {
+  const browser = await chromium.launch();
+  const errors = [];
+  async function fresh() {
+    const ctx = await browser.newContext({ viewport: { width: 390, height: 760 }, deviceScaleFactor: 1, hasTouch: true, isMobile: true });
+    const page = await ctx.newPage();
+    page.on('pageerror', (e) => errors.push('PAGEERROR ' + e.message + '\n' + e.stack));
+    page.on('console', (m) => { if (m.type() === 'error') errors.push('CONSOLE ' + m.text()); });
+    await page.goto(url);
+    await page.waitForFunction(() => window.__grimoire && window.__grimoire.S);
+    page.click2 = (sel) => page.locator(sel).first().click();
+    page.g = (fn, arg) => page.evaluate(fn, arg);
+    return { ctx, page };
+  }
+  // Seat a fixed cast through the real deal screen, then start night 1.
+  async function cast(page, chars) {
+    await page.g((chars) => {
+      const { S, E, render } = window.__grimoire;
+      S.setup.count = chars.length;
+      const g = E.newGame(S.setup, E.mulberry32(5));
+      g.players.forEach((p, i) => { const [c, b] = chars[i].split(':'); p.char = c; p.believes = b || null; p.align = E.alignOfChar(g, c); p.reminders = []; });
+      E.tidySetup(g, E.mulberry32(9));
+      S.game = g; S.ui.tab = 'deal'; render();
+    }, chars);
+    await page.click2('[data-act="begin-night1"]');
+  }
+  const state = (page) => page.g(() => JSON.parse(JSON.stringify(window.__grimoire.S.game)));
+  const text = (page, sel = '#main') => page.locator(sel).innerText();
+  const pickName = (page, scope, name) => page.locator(`${scope} .pk`, { hasText: name }).first().click();
+  const next = (page) => page.click2('[data-act="night-next"]');
+  async function test(name, fn) {
+    const { ctx, page } = await fresh();
+    try { await fn(page); passed++; }
+    catch (e) { errors.push(`FAILED: ${name}\n${e.stack}`); await page.screenshot({ path: `${out}/fail-${passed}.png` }); }
+    await ctx.close();
+  }
+
+  await test('setup: count changes the distribution and seat rows; names persist across reload', async (page) => {
+    assert.match(await text(page), /5\s*Townsfolk\s*1\s*Outsider\s*1\s*Minion\s*1\s*Demon/i);
+    for (let i = 0; i < 7; i++) await page.click2('[data-act="count"][data-d="1"]');
+    assert.strictEqual(await page.locator('#count-val').innerText(), '15');
+    assert.match(await text(page), /9\s*Townsfolk\s*2\s*Outsiders\s*3\s*Minions\s*1\s*Demon/i);
+    assert.strictEqual(await page.locator('[data-in="name"]').count(), 15);
+    assert(await page.locator('[data-act="count"][data-d="1"]').isDisabled());
+    for (let i = 0; i < 10; i++) await page.click2('[data-act="count"][data-d="-1"]');
+    assert.strictEqual(await page.locator('#count-val').innerText(), '5');
+    assert.match(await text(page), /3\s*Townsfolk\s*0\s*Outsiders\s*1\s*Minion\s*1\s*Demon/i);
+    assert.match(await text(page), /With 5 or 6 players/);
+    await page.fill('#name-0', 'Tony <b>&"x');
+    await page.click2('[data-act="move"][data-i="0"][data-d="1"]');
+    assert.strictEqual(await page.inputValue('#name-1'), 'Tony <b>&"x');
+    await page.reload();
+    await page.waitForFunction(() => window.__grimoire && window.__grimoire.S);
+    assert.strictEqual(await page.inputValue('#name-1'), 'Tony <b>&"x');
+    assert.strictEqual(await page.locator('#count-val').innerText(), '5');
+    await page.click2('[data-act="deal"]');
+    assert.match(await text(page), /Tony <b>&"x/);
+  });
+
+  await test('script: too few Minions blocks the deal with a clear message', async (page) => {
+    for (let i = 0; i < 5; i++) await page.click2('[data-act="count"][data-d="1"]');
+    await page.click2('[data-act="edit-script"]');
+    await page.click2('[data-act="toggle-char"][data-id="witch"]');
+    await page.click2('[data-act="tab"][data-t="setup"]');
+    assert.match(await text(page), /needs 3 Minions, but the script has 2/);
+    assert(await page.locator('[data-act="deal"]').isDisabled());
+    await page.click2('[data-act="edit-script"]');
+    await page.click2('[data-act="toggle-char"][data-id="saboteur"]');
+    await page.click2('[data-act="tab"][data-t="setup"]');
+    assert(!(await page.locator('[data-act="deal"]').isDisabled()));
+  });
+
+  await test('deal: manual swap, bluff and red herring edits, hand-out shows the Drunk a false role', async (page) => {
+    await cast(page, ['fortuneteller', 'imp', 'drunk:empath', 'poisoner', 'mayor', 'saint', 'soldier']);
+    await page.click2('[data-act="undo"]'); // back to the deal
+    let g = await state(page);
+    assert.strictEqual(g.phase, 'review');
+    assert.strictEqual(g.bluffs.length, 3);
+    assert(!g.bluffs.includes('empath'), 'the Drunk\'s false role is never a bluff');
+    await page.click2('[data-act="sheet-bluff"][data-i="0"]');
+    await page.locator('#sheet-layer .pk').first().click();
+    await page.click2('[data-act="sheet-herring"]');
+    await pickName(page, '#sheet-layer', 'Esme');
+    g = await state(page);
+    assert(g.players[4].reminders.some((r) => r.kind === 'redherring'));
+    assert.strictEqual(g.players.filter((p) => p.reminders.some((r) => r.kind === 'redherring')).length, 1);
+    // swap seat 7 to the Slayer by hand
+    await page.locator('[data-act="sheet-char"]').nth(6).click();
+    await page.locator('#sheet-layer .pk', { hasText: 'Slayer' }).click();
+    g = await state(page);
+    assert.strictEqual(g.players[6].char, 'slayer');
+    await page.click2('[data-act="start-reveal"]');
+    assert.strictEqual(await page.locator('#tabs').isVisible(), false);
+    await page.click2('[data-act="reveal-show"]'); assert.match(await text(page), /Fortune Teller/);
+    await page.click2('[data-act="reveal-hide"]'); await page.click2('[data-act="reveal-show"]'); assert.match(await text(page), /Imp[\s\S]*You are evil/);
+    await page.click2('[data-act="reveal-hide"]'); await page.click2('[data-act="reveal-show"]');
+    const drunkView = await text(page);
+    assert.match(drunkView, /Empath/); assert.doesNotMatch(drunkView, /Drunk/); assert.match(drunkView, /You are good/);
+    await page.reload(); await page.waitForFunction(() => window.__grimoire && window.__grimoire.S);
+    assert.match(await text(page), /Pass the phone to/); // a reload never leaves a role on screen
+  });
+
+  await test('night 1 walk-through, poison carries into the day, then Imp kill and Undo', async (page) => {
+    await cast(page, ['fortuneteller', 'imp', 'empath', 'poisoner', 'mayor', 'saint', 'soldier']);
+    assert.match(await text(page), /Dusk/);
+    await next(page); assert.match(await text(page), /Minion info[\s\S]*Dov/);
+    await page.click2('[data-act="card-demon"]'); assert.match(await text(page, '#card-layer'), /This is the Demon[\s\S]*Bram/);
+    await page.click2('[data-act="card-close"]');
+    await next(page); assert.match(await text(page), /Demon info/);
+    await page.click2('[data-act="card-minions"]'); assert.match(await text(page, '#card-layer'), /This is your Minion[\s\S]*Dov/); await page.click2('[data-act="card-close"]');
+    await page.click2('[data-act="card-bluffs"]'); assert.strictEqual(await page.locator('#card-layer .tokc').count(), 3); await page.click2('[data-act="card-close"]');
+    await next(page); assert.match(await text(page), /Poisoner/);
+    assert(await page.locator('[data-act="choice-confirm"]').isDisabled());
+    await pickName(page, '#main', 'Cleo');
+    await page.click2('[data-act="choice-confirm"]');
+    assert.match(await text(page), /poisons Cleo/);
+    await next(page); // empath (Cleo), poisoned: neighbours Bram (evil) and Dov (evil) = 2
+    assert.match(await text(page), /Empath[\s\S]*not working[\s\S]*Living neighbours: Dov and Bram/);
+    assert.strictEqual(await page.locator('.answer .val').innerText(), '2');
+    await page.click2('[data-act="num"][data-d="-1"]');
+    assert.match(await text(page), /true answer is 2/);
+    await page.click2('[data-act="card-num"]'); assert.match(await text(page, '#card-layer'), /Evil neighbours\s*1/); await page.click2('[data-act="card-close"]');
+    await next(page); assert.match(await text(page), /Fortune Teller/);
+    await pickName(page, '#main', 'Bram'); await pickName(page, '#main', 'Finn');
+    assert.match(await text(page), /True answer: YES\. Bram is the Imp/);
+    await pickName(page, '#main', 'Greta'); // replaces the oldest pick (Bram)
+    const g0 = await state(page);
+    assert.deepStrictEqual(g0.night.picks.fortuneteller.sel, ['p6', 'p7']);
+    await next(page); assert.match(await text(page), /Dawn[\s\S]*No one died in the night/);
+    await page.click2('[data-act="start-day"]');
+    let g = await state(page);
+    assert.strictEqual(g.phase, 'day'); assert(g.players[2].reminders.some((r) => r.kind === 'poisoned'));
+    await page.click2('[data-act="no-exec"]'); await page.click2('[data-act="start-night"]');
+    g = await state(page);
+    assert(!g.players[2].reminders.some((r) => r.kind === 'poisoned'), 'poison clears at dusk');
+    await next(page); // poisoner
+    await pickName(page, '#main', 'Greta'); await page.click2('[data-act="choice-confirm"]');
+    await next(page); assert.match(await text(page), /Imp/);
+    await pickName(page, '#main', 'Greta'); // poisoned Soldier dies
+    assert.match(await page.locator('.opt.rec').innerText(), /Greta dies/);
+    await pickName(page, '#main', 'Esme');
+    assert.match(await text(page), /Esme dies[\s\S]*Another player dies instead/);
+    await pickName(page, '#main', 'Ada');
+    await page.click2('.opt.rec');
+    g = await state(page);
+    assert.strictEqual(g.players[0].alive, false);
+    assert.doesNotMatch((await page.locator('.steps').innerText()), /Fortune Teller/); // dead FT no longer wakes
+    await page.click2('[data-act="undo"]');
+    g = await state(page);
+    assert.strictEqual(g.players[0].alive, true);
+    assert.match(await page.locator('.steps').innerText(), /Fortune Teller/);
+  });
+
+  await test('Imp passes to a Minion: the new Imp is told and acts next night', async (page) => {
+    await cast(page, ['fortuneteller', 'imp', 'empath', 'poisoner', 'mayor', 'saint', 'soldier']);
+    await page.g(() => { const { S, E, render } = window.__grimoire; E.startDay(S.game); E.noExecution(S.game); E.startNight(S.game); render(); });
+    await page.click2('[data-act="night-goto"][data-id="imp"]');
+    await pickName(page, '#main', 'Bram');
+    assert.match(await page.locator('.opt.rec').innerText(), /Bram dies and Dov becomes the Imp/);
+    await page.click2('.opt.rec');
+    assert.match(await text(page), /Dov is now the Imp and does not know it yet/);
+    await page.click2('[data-act="card-youare"]');
+    assert.match(await text(page, '#card-layer'), /You are the[\s\S]*Imp[\s\S]*You are evil/);
+    await page.click2('[data-act="card-close"]');
+    await page.click2('[data-act="told"]');
+    let g = await state(page);
+    assert.strictEqual(g.players[3].char, 'imp'); assert.strictEqual(g.players[3].needsTold, false); assert.strictEqual(g.pendingWin, null);
+    assert.doesNotMatch(await page.locator('.steps').innerText(), /New role/);
+    await page.click2('[data-act="night-goto"][data-id="dawn"]');
+    assert.match(await text(page), /Last night, Bram died/);
+  });
+
+  await test('day: Witch curse, then the Nun executes a Townsfolk nominator and ends the day', async (page) => {
+    await cast(page, ['nun', 'imp', 'empath', 'witch', 'mayor', 'saint', 'soldier']);
+    await page.click2('[data-act="night-goto"][data-id="witch"]');
+    await pickName(page, '#main', 'Cleo'); await page.click2('[data-act="choice-confirm"]');
+    await page.click2('[data-act="night-goto"][data-id="dawn"]'); await page.click2('[data-act="start-day"]');
+    assert.match(await text(page), /4 votes needed/);
+    await page.click2('[data-act="nom-open"]');
+    await pickName(page, '#sheet-layer', 'Cleo'); await pickName(page, '#sheet-layer', 'Ada');
+    assert.match(await text(page, '#sheet-layer'), /Witch's curse[\s\S]*Cleo was cursed/);
+    await page.click2('[data-act="trig-yes"]');
+    assert.match(await text(page, '#sheet-layer'), /Nun's power[\s\S]*Cleo is a Townsfolk/);
+    await page.click2('[data-act="trig-yes"]');
+    const g = await state(page);
+    assert.strictEqual(g.players[2].alive, false); assert.strictEqual(g.day.ended, true); assert.strictEqual(g.day.executed, 'p3');
+    assert.match(await text(page), /Day 1 is over[\s\S]*Cleo was executed/i);
+    await page.click2('[data-act="start-night"]');
+    assert.doesNotMatch(await page.locator('.steps').innerText(), /Undertaker/);
+  });
+
+  await test('day: voting with ghost votes, ties, block, execution, Undertaker next night', async (page) => {
+    await cast(page, ['undertaker', 'imp', 'empath', 'poisoner', 'mayor', 'saint', 'soldier', 'oracle']);
+    await page.g(() => { const { S, E, render } = window.__grimoire; const g = S.game; E.startDay(g); E.killPlayer(g, 'p8', 'storyteller'); g.pendingWin = null; render(); });
+    assert.match(await text(page), /4 votes needed: half of the 7 living/);
+    const nominate = async (by, on, voters) => {
+      await page.click2('[data-act="nom-open"]');
+      await pickName(page, '#sheet-layer', by); await pickName(page, '#sheet-layer', on);
+      for (const v of voters) await pickName(page, '#sheet-layer', v);
+      await page.click2('[data-act="vote-lock"]');
+      const t = await text(page, '#sheet-layer');
+      await page.click2('#sheet-layer [data-act="sheet-close"]');
+      return t;
+    };
+    assert.match(await nominate('Ada', 'Bram', ['Ada', 'Cleo', 'Dov']), /3 votes[\s\S]*Not enough/);
+    assert.match(await nominate('Bram', 'Cleo', ['Ada', 'Bram', 'Dov', 'Hugo']), /4 votes[\s\S]*Cleo is about to die/);
+    let g = await state(page);
+    assert.strictEqual(g.players[7].ghostVote, false);
+    assert.match(await nominate('Cleo', 'Dov', ['Ada', 'Bram', 'Cleo', 'Esme']), /ties the highest vote/);
+    g = await state(page); assert.strictEqual(g.day.block, null);
+    // the dead player has no vote left, the nominator and nominee lists respect once-per-day
+    await page.click2('[data-act="nom-open"]');
+    assert(await page.locator('#sheet-layer .pk', { hasText: 'Ada' }).isDisabled());
+    assert(await page.locator('#sheet-layer .pk', { hasText: 'Hugo' }).isDisabled());
+    await pickName(page, '#sheet-layer', 'Dov');
+    assert(await page.locator('#sheet-layer .pk', { hasText: 'Bram' }).isDisabled());
+    await pickName(page, '#sheet-layer', 'Ada');
+    assert(await page.locator('#sheet-layer .pk', { hasText: 'Hugo' }).isDisabled());
+    for (const v of ['Bram', 'Cleo', 'Dov', 'Esme', 'Finn']) await pickName(page, '#sheet-layer', v);
+    await page.click2('[data-act="vote-lock"]'); await page.click2('#sheet-layer [data-act="sheet-close"]');
+    assert.match(await text(page), /Ada is about to die with 5 votes/);
+    await page.click2('[data-act="exec-block"]');
+    assert.match(await text(page), /Ada was executed/);
+    await page.click2('[data-act="start-night"]');
+    assert.doesNotMatch(await page.locator('.steps').innerText(), /Undertaker/); // the Undertaker herself died
+    g = await state(page); assert.strictEqual(g.lastExecuted.char, 'undertaker');
+  });
+
+  await test('Undertaker sees the executed character; Slayer shot; Scarlet Woman takes over; win banner', async (page) => {
+    await cast(page, ['undertaker', 'imp', 'empath', 'scarletwoman', 'mayor', 'saint', 'slayer', 'oracle']);
+    await page.click2('[data-act="night-goto"][data-id="dawn"]'); await page.click2('[data-act="start-day"]');
+    await page.click2('[data-act="tab"][data-t="town"]');
+    await page.locator('.tok', { hasText: 'Finn' }).click();
+    await page.click2('#sheet-layer [data-act="execute"]');
+    let g = await state(page);
+    assert.strictEqual(g.pendingWin.team, 'evil'); // the Saint was executed
+    assert.match(await text(page), /Evil wins\?[\s\S]*Finn was the Saint/);
+    await page.click2('[data-act="win-no"]');
+    await page.click2('[data-act="start-night"]');
+    assert.match(await page.locator('.steps').innerText(), /Undertaker/);
+    await page.click2('[data-act="night-goto"][data-id="undertaker"]');
+    assert.match(await text(page), /Finn was executed\. They were the Saint/);
+    await page.click2('[data-act="card-char"]'); assert.match(await text(page, '#card-layer'), /Saint/); await page.click2('[data-act="card-close"]');
+    await page.click2('[data-act="night-goto"][data-id="oracle"]');
+    assert.strictEqual(await page.locator('.answer .val').innerText(), '0');
+    await page.click2('[data-act="night-goto"][data-id="dawn"]'); await page.click2('[data-act="start-day"]');
+    await page.click2('[data-act="slayer-open"]');
+    await pickName(page, '#sheet-layer', 'Bram');
+    assert.match(await text(page, '#sheet-layer'), /Bram is the Imp and dies/);
+    await page.click2('#sheet-layer [data-act="slayer-fire"].primary');
+    g = await state(page);
+    assert.strictEqual(g.players[1].alive, false); assert.strictEqual(g.players[3].char, 'imp'); assert.strictEqual(g.players[3].needsTold, true); assert.strictEqual(g.pendingWin, null);
+    assert.strictEqual(await page.locator('[data-act="slayer-open"]').count(), 0);
+    await page.click2('[data-act="no-exec"]'); await page.click2('[data-act="start-night"]');
+    assert.match(await page.locator('.steps').innerText(), /New role[\s\S]*Imp/);
+    // new Imp is executed later with fewer than 5 alive: good wins
+    await page.g(() => { const { S, E, render } = window.__grimoire; const g = S.game; g.players[3].needsTold = false; E.startDay(g); ['p1', 'p3', 'p5'].forEach((id) => E.killPlayer(g, id, 'storyteller')); render(); });
+    await page.click2('[data-act="tab"][data-t="town"]');
+    await page.locator('.tok', { hasText: 'Dov' }).click();
+    await page.click2('#sheet-layer [data-act="execute"]');
+    assert.match(await text(page), /Good wins\?[\s\S]*The Demon is dead/);
+    await page.click2('[data-act="win-yes"]');
+    assert.match(await text(page), /Game over[\s\S]*Good wins[\s\S]*Who was who/i);
+    await page.click2('[data-act="again"]');
+    assert.match(await text(page), /Who is at the table tonight/);
+    assert.strictEqual(await page.inputValue('#name-0'), 'Ada');
+  });
+
+  await test('Fang Gu jump through the interface; Recluse alternative offered', async (page) => {
+    await cast(page, ['undertaker', 'fanggu', 'empath', 'scarletwoman', 'recluse', 'saint', 'slayer', 'oracle']);
+    await page.g(() => { const { S, E, render } = window.__grimoire; E.startDay(S.game); E.noExecution(S.game); E.startNight(S.game); render(); });
+    await page.click2('[data-act="night-goto"][data-id="fanggu"]');
+    await pickName(page, '#main', 'Esme');
+    assert.strictEqual(await page.locator('.opt').count(), 3); // jump, plain kill (Recluse), no one dies
+    await pickName(page, '#main', 'Finn');
+    assert.match(await page.locator('.opt.rec').innerText(), /Finn becomes an evil Fang Gu and Bram dies/);
+    await page.click2('.opt.rec');
+    const g = await state(page);
+    assert.strictEqual(g.players[5].char, 'fanggu'); assert.strictEqual(g.players[5].align, 'evil'); assert.strictEqual(g.players[1].alive, false);
+    assert.strictEqual(g.players[3].char, 'scarletwoman'); assert.strictEqual(g.pendingWin, null);
+    assert.match(await text(page), /Bram[\s\S]*Finn is now the Fang Gu/);
+    await page.click2('[data-act="tab"][data-t="town"]');
+    assert.match(await page.locator('.tok', { hasText: 'Finn' }).innerText(), /Fang Gu/);
+    assert.strictEqual(await page.locator('.tok .pip.told').count(), 1);
+  });
+
+  await test('town: public view hides roles and blocks taps; sheet edits; reminders; rename; revive', async (page) => {
+    await cast(page, ['undertaker', 'nodashii', 'empath', 'scarletwoman', 'recluse', 'saint', 'slayer', 'oracle']);
+    await page.click2('[data-act="tab"][data-t="town"]');
+    assert.strictEqual(await page.locator('.tok .pip.poisoned').count(), 2); // No Dashii neighbours: Undertaker and Empath
+    await page.click2('[data-act="town-view"][data-v="pub"]');
+    const pub = await text(page);
+    assert.doesNotMatch(pub, /No Dashii|Undertaker|Recluse|Demon bluffs/);
+    assert.strictEqual(await page.locator('.pip').count(), 0);
+    await page.locator('.tok').first().click();
+    assert.strictEqual(await page.locator('#sheet-layer .sheet').count(), 0);
+    await page.click2('[data-act="town-view"][data-v="st"]');
+    await page.locator('.tok', { hasText: 'Ada' }).click();
+    assert.match(await text(page, '#sheet-layer'), /Undertaker[\s\S]*poisoned by the No Dashii/);
+    await page.click2('[data-act="rem-open"]'); await page.fill('#rem-text', 'Claims <Oracle>'); await page.click2('[data-act="rem-add-custom"]');
+    assert.match(await text(page, '#sheet-layer'), /Claims <Oracle>/);
+    await page.fill('#p-name', 'Adelaide'); await page.fill('#p-notes', 'trust?');
+    await page.click2('#sheet-layer [data-act="kill"]');
+    let g = await state(page);
+    assert.strictEqual(g.players[0].name, 'Adelaide'); assert.strictEqual(g.players[0].notes, 'trust?'); assert.strictEqual(g.players[0].alive, false);
+    assert.deepStrictEqual(g.night.deaths, ['p1']);
+    await page.click2('#sheet-layer [data-act="ghost"]'); await page.click2('#sheet-layer [data-act="revive"]');
+    g = await state(page);
+    assert.strictEqual(g.players[0].alive, true); assert.deepStrictEqual(g.night.deaths, []);
+    await page.click2('#sheet-layer [data-act="sheet-char"]');
+    await page.locator('#sheet-layer .pk', { hasText: 'Drunk' }).click();
+    g = await state(page);
+    assert.strictEqual(g.players[0].char, 'drunk'); assert(g.players[0].believes);
+    await page.click2('#sheet-layer [data-act="sheet-close"]');
+    assert.match(await text(page), /Adelaide/);
+  });
+
+  await test('save code round trip, abandon, undo, and a written message card', async (page) => {
+    await cast(page, ['undertaker', 'nodashii', 'empath', 'scarletwoman', 'recluse', 'saint', 'slayer', 'oracle']);
+    await page.click2('[data-act="menu"]'); await page.click2('[data-act="backup-open"]');
+    const code = await page.inputValue('#backup-out');
+    await page.click2('#sheet-layer [data-act="sheet-close"]');
+    await page.click2('[data-act="menu"]'); await page.click2('[data-act="abandon-ask"]'); await page.click2('[data-act="abandon"]');
+    assert.match(await text(page), /Who is at the table tonight/);
+    await page.click2('[data-act="menu"]'); await page.click2('[data-act="backup-open"]');
+    await page.fill('#backup-in', 'not a code'); await page.click2('[data-act="backup-load"]');
+    assert.match(await page.locator('#toast').innerText(), /not a valid save code/);
+    await page.fill('#backup-in', code); await page.click2('[data-act="backup-load"]');
+    const g = await state(page);
+    assert.strictEqual(g.phase, 'night'); assert.strictEqual(g.players[1].char, 'nodashii');
+    await page.click2('[data-act="menu"]'); await page.click2('[data-act="msg-open"]');
+    await page.fill('#msg-text', 'Did you nominate today?'); await page.click2('[data-act="msg-show"]');
+    assert.match(await text(page, '#card-layer'), /Did you nominate today\?/);
+    await page.click2('[data-act="card-close"]');
+    await page.reload(); await page.waitForFunction(() => window.__grimoire && window.__grimoire.S);
+    assert.strictEqual((await state(page)).phase, 'night');
+  });
+
+  await test('own character: appears on the script, in the deal and in the night walk-through', async (page) => {
+    await page.click2('[data-act="edit-script"]'); await page.click2('[data-act="custom-new"]');
+    await page.fill('#cc-name', 'Lookout'); await page.fill('#cc-icon', '🔭'); await page.fill('#cc-ability', 'Each night, you learn whether your left neighbour woke.');
+    await page.selectOption('#cc-wake', 'both'); await page.selectOption('#cc-when', 'early'); await page.click2('[data-act="custom-save"]');
+    assert.match(await text(page), /Lookout[\s\S]*your own/);
+    await page.click2('[data-act="script-tab"][data-t="night"]');
+    assert.match(await text(page), /Witch\s*Lookout\s*Empath/);
+    await page.click2('[data-act="tab"][data-t="setup"]');
+    await page.g(() => {
+      const { S, E, render } = window.__grimoire;
+      const g = E.newGame(S.setup, E.mulberry32(5));
+      const id = S.setup.custom[0].id;
+      if (!g.players.some((p) => p.char === id)) { const t = g.players.find((p) => E.teamOf(g, p.char) === 'townsfolk'); t.char = id; }
+      S.game = g; S.ui.tab = 'deal'; render();
+    });
+    assert.match(await text(page), /Lookout/);
+    await page.click2('[data-act="begin-night1"]');
+    assert.match(await page.locator('.steps').innerText(), /Lookout/);
+    await page.locator('.stp', { hasText: 'Lookout' }).click();
+    assert.match(await text(page), /Lookout[\s\S]*left neighbour woke[\s\S]*run this ability/);
+  });
+
+  await test('role reminders: every shown role name opens what it does, without triggering the row behind it', async (page) => {
+    await cast(page, ['fortuneteller', 'imp', 'drunk:empath', 'poisoner', 'mayor', 'saint', 'soldier']);
+    await page.click2('[data-act="undo"]'); // the deal
+    await page.locator('.li.tap .clink', { hasText: 'Fortune Teller' }).click();
+    assert.match(await text(page, '#info-layer'), /Fortune Teller[\s\S]*Townsfolk[\s\S]*choose 2 players[\s\S]*Wakes every night\./);
+    assert.strictEqual(await page.locator('#sheet-layer .sheet').count(), 0); // did not open the swap sheet
+    await page.click2('[data-act="info-close"]');
+    await page.locator('.li.tap .clink', { hasText: 'Empath' }).first().click(); // the Drunk's false role
+    assert.match(await text(page, '#info-layer'), /Empath[\s\S]*alive neighbors/);
+    await page.mouse.click(5, 5); // tap outside closes it
+    assert.strictEqual(await page.locator('#info-layer .info').count(), 0);
+    await page.locator('.li.tap').nth(1).click({ position: { x: 20, y: 20 } }); // the rest of the row still swaps
+    assert.match(await text(page, '#sheet-layer'), /Character for Bram/);
+    await page.locator('#sheet-layer .mini.q').first().click();
+    assert.strictEqual(await page.locator('#info-layer .info').count(), 1);
+    assert.strictEqual((await state(page)).players[1].char, 'imp'); // reading about a role does not choose it
+    await page.click2('[data-act="info-close"]'); await page.click2('[data-act="sheet-close"]');
+    await page.click2('[data-act="begin-night1"]');
+    await page.click2('[data-act="night-goto"][data-id="demoninfo"]');
+    await page.click2('[data-act="card-bluffs"]');
+    await page.locator('#card-layer .tokc').first().click();
+    assert.strictEqual(await page.locator('#info-layer .info').count(), 1); // works on top of a full-screen card
+    await page.click2('[data-act="info-close"]');
+    assert.strictEqual(await page.locator('#card-layer .tokc').count(), 3);
+    await page.click2('[data-act="card-close"]');
+    await page.click2('[data-act="night-goto"][data-id="poisoner"]');
+    await page.locator('#main .actor .clink').click();
+    assert.match(await text(page, '#info-layer'), /Poisoner[\s\S]*Minion[\s\S]*evil[\s\S]*poisoned tonight/i);
+    await page.click2('[data-act="info-close"]');
+    await pickName(page, '#main', 'Ada'); await page.click2('[data-act="choice-confirm"]');
+    await page.click2('[data-act="tab"][data-t="log"]');
+    await page.locator('#main .log-li .clink', { hasText: 'Poisoner' }).click();
+    assert.strictEqual(await page.locator('#info-layer .info').count(), 1);
+    await page.click2('[data-act="info-close"]');
+    await page.click2('[data-act="tab"][data-t="script"]'); await page.click2('[data-act="script-tab"][data-t="night"]');
+    await page.locator('#main li .clink', { hasText: 'Ravenkeeper' }).click();
+    assert.match(await text(page, '#info-layer'), /Wakes only on a night they are killed/);
+    await page.click2('[data-act="info-close"]');
+    await page.click2('[data-act="tab"][data-t="town"]');
+    assert((await page.locator('#main .clink').count()) >= 3); // bluffs
+    const bad = await page.g(() => [...document.querySelectorAll('button button')].length);
+    assert.strictEqual(bad, 0, 'no nested buttons');
+  });
+
+  await browser.close();
+  console.log(errors.length ? 'ERRORS:\n' + errors.join('\n\n') : passed + ' interface scenarios passed');
+  process.exit(errors.length ? 1 : 0);
+})();

@@ -1,0 +1,1283 @@
+/* Storyteller's Grimoire: interface. State lives in S (saved) and U (this visit only). */
+(function () {
+  'use strict';
+  const D = window.CT_DATA, E = window.CT_ENGINE;
+  const KEY = 'grimoire.v1';
+  const rng = Math.random;
+  const $ = (sel) => document.querySelector(sel);
+
+  let S = null;
+  const U = { sheet: null, card: null, info: null, nom: null, scriptTab: 'chars', reveal: false, remote: null,
+    timer: { dur: 300, left: 300, end: null, rang: false } };
+  let undoStack = [];
+  let hadLocal = false, touched = false, started = false;
+
+  // ---------- helpers ----------
+  const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const G = () => S.game;
+  const ctx = () => S.game || { custom: S.setup.custom };
+  const C = (id) => E.ch(ctx(), id) || { id: id, name: 'Unknown', team: 'townsfolk', icon: '?', ability: '' };
+  const cname = (id) => C(id).name;
+  const P = (pid) => E.P(G(), pid);
+  const seatNo = (pid) => E.seatOf(G(), pid) + 1;
+  const plural = (n, one, many) => n + ' ' + (n === 1 ? one : (many || one + 's'));
+  const listAnd = (arr) => arr.length <= 1 ? arr.join('') : arr.slice(0, -1).join(', ') + ' and ' + arr[arr.length - 1];
+  const teamName = (t) => D.TEAMS[t].name;
+
+  function fresh() {
+    return { v: 1, savedAt: 0, setup: E.defaultSetup(), game: null, ui: { tab: 'setup', townView: 'st' } };
+  }
+  function normalize(s) {
+    const f = fresh();
+    if (!s || s.v !== 1 || typeof s !== 'object') return f;
+    s.setup = s.setup || f.setup;
+    s.setup.names = (s.setup.names || []).concat(f.setup.names).slice(0, D.MAX_PLAYERS);
+    s.setup.script = Object.assign({}, f.setup.script, s.setup.script || {});
+    s.setup.custom = s.setup.custom || [];
+    s.setup.count = Math.max(D.MIN_PLAYERS, Math.min(D.MAX_PLAYERS, s.setup.count | 0 || 8));
+    s.ui = Object.assign({}, f.ui, s.ui || {});
+    if (s.game && (!Array.isArray(s.game.players) || !s.game.phase)) s.game = null;
+    return s;
+  }
+
+  // ---------- persistence ----------
+  function saveLocal() {
+    try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) { /* storage may be unavailable */ }
+    try { localStorage.setItem(KEY + '.undo', JSON.stringify(undoStack.slice(-25))); } catch (e) { /* too large or unavailable */ }
+  }
+  function save() {
+    S.savedAt = Date.now();
+    touched = true;
+    saveLocal();
+    scheduleCloud();
+  }
+  function loadLocal() {
+    try {
+      const raw = localStorage.getItem(KEY);
+      if (!raw) return null;
+      const s = JSON.parse(raw);
+      try { undoStack = JSON.parse(localStorage.getItem(KEY + '.undo') || '[]') || []; } catch (e) { undoStack = []; }
+      return s;
+    } catch (e) { return null; }
+  }
+
+  /* Cloud copy of the save, private to the signed-in viewer. Best effort: the app works without it. */
+  const cloud = { ref: null, ready: false, writing: false, dirty: false, timer: null, hold: false };
+  async function initCloud() {
+    try {
+      if (!window.claude || typeof window.claude.use !== 'function') return;
+      const both = await Promise.all([window.claude.use('db'), window.claude.use('user')]);
+      const db = both[0], user = both[1];
+      if (!db || !user) return;
+      const id = await user.id();
+      if (!id) return;
+      cloud.ref = db.doc('data/users/' + id + '/save');
+      readCloud(0);
+    } catch (e) { /* no cloud copy this visit */ }
+  }
+  function withTimeout(promise, ms) {
+    return new Promise((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error('timeout')), ms);
+      promise.then((v) => { clearTimeout(t); resolve(v); }, (err) => { clearTimeout(t); reject(err); });
+    });
+  }
+  async function readCloud(attempt) {
+    try {
+      const snap = await withTimeout(cloud.ref.get(), 10000);
+      if (!snap.exists && snap.metadata && snap.metadata.fromCache) throw new Error('unconfirmed');
+      if (snap.exists) {
+        const d = snap.data();
+        let remote = null;
+        try { remote = JSON.parse(d.json); } catch (e) { remote = null; }
+        if (remote && remote.v === 1) offerRemote(remote);
+      }
+      cloud.ready = true;
+      if (cloud.dirty) scheduleCloud();
+    } catch (e) {
+      if (attempt < 20) setTimeout(() => readCloud(attempt + 1), 15000);
+    }
+  }
+  function offerRemote(remote) {
+    if (!hadLocal && !touched) {
+      S = normalize(remote);
+      saveLocal();
+      softRender();
+      if (S.game) toast('Picked up your saved game.');
+    } else if (remote.game && (remote.savedAt || 0) > (S.savedAt || 0) + 5000) {
+      U.remote = remote; cloud.hold = true;
+      softRender();
+    } else if (remote.game && !hadLocal && !S.game) {
+      U.remote = remote; cloud.hold = true;
+      softRender();
+    }
+  }
+  function scheduleCloud() {
+    cloud.dirty = true;
+    if (!cloud.ready || cloud.hold || !cloud.ref) return;
+    clearTimeout(cloud.timer);
+    cloud.timer = setTimeout(pushCloud, 2000);
+  }
+  async function pushCloud() {
+    if (cloud.writing) { scheduleCloud(); return; }
+    cloud.writing = true; cloud.dirty = false;
+    try {
+      await cloud.ref.set({ v: 1, savedAt: S.savedAt, json: JSON.stringify(S) });
+    } catch (e) {
+      const code = e && e.code;
+      if (code === 'revoked' || code === 'not_granted' || code === 'invalid_argument' || code === 'quota_exceeded') cloud.ready = false;
+    }
+    cloud.writing = false;
+    if (cloud.dirty) scheduleCloud();
+  }
+
+  // ---------- state changes ----------
+  function pushUndo() {
+    undoStack.push(JSON.stringify({ game: S.game, tab: S.ui.tab }));
+    if (undoStack.length > 40) undoStack.shift();
+  }
+  /* A step the Storyteller might want to take back. */
+  function commit(fn) { pushUndo(); fn(); save(); render(); }
+  /* A small change (a selection, a page turn) that is not worth an undo entry. */
+  function mutate(fn) { fn(); save(); render(); }
+  function undo() {
+    const raw = undoStack.pop();
+    if (!raw) { toast('Nothing to undo.'); return; }
+    const prev = JSON.parse(raw);
+    S.game = prev.game; S.ui.tab = prev.tab;
+    U.sheet = null; U.nom = null; U.card = null; U.reveal = false; U.info = null;
+    save(); render(); renderInfo(); toast('Undone.');
+  }
+  let toastTimer = null;
+  function toast(msg) {
+    const el = $('#toast');
+    el.textContent = msg;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { el.textContent = ''; }, 2600);
+  }
+
+  // ---------- small view pieces ----------
+  function disc(charId, cls) {
+    const c = C(charId);
+    return `<span class="disc ${cls || ''} t-${c.team}"><span class="ico">${esc(c.icon)}</span></span>`;
+  }
+  function teamPill(team) { return `<span class="pill c-${team}">${teamName(team)}</span>`; }
+  function pk(stepId) {
+    const n = G().night;
+    if (!n.picks[stepId]) n.picks[stepId] = { sel: [] };
+    return n.picks[stepId];
+  }
+  function peek(stepId) { const n = G().night; return (n && n.picks[stepId]) || { sel: [] }; }
+  function picksGrid(stepId, opt) {
+    opt = opt || {};
+    const st = peek(stepId), g = G();
+    return `<div class="picks">${g.players.map((p, i) => {
+      const off = (opt.exclude || []).indexOf(p.id) >= 0 || (opt.aliveOnly && !p.alive);
+      const on = st.sel.indexOf(p.id) >= 0;
+      return `<button class="pk ${on ? 'on' : ''} ${p.alive ? '' : 'dead'}" ${off ? 'disabled' : ''} data-act="pick" data-step="${esc(stepId)}" data-pid="${p.id}" data-max="${opt.max || 1}" aria-pressed="${on}"><span class="s">${i + 1}</span><span class="n">${esc(p.name)}</span>${p.alive ? '' : '<span class="x">dead</span>'}</button>`;
+    }).join('')}</div>`;
+  }
+  function charSelect(id, value, teams, act) {
+    const g = ctx();
+    const ids = (G() ? G().scriptIds : E.scriptIds(S.setup));
+    const by = E.scriptByTeam(g, ids);
+    return `<select id="${id}" data-change="${act}">${teams.map((t) => `<optgroup label="${D.TEAMS[t].plural}">${by[t].map((cid) => `<option value="${esc(cid)}" ${cid === value ? 'selected' : ''}>${esc(cname(cid))}</option>`).join('')}</optgroup>`).join('')}</select>`;
+  }
+  const ALL_TEAMS = ['townsfolk', 'outsider', 'minion', 'demon'];
+  function impairTags(p) {
+    const g = G(), tags = [];
+    if (p.char === 'drunk') tags.push(`<span class="tag warn">${lk('The Drunk, thinks they are the ' + cname(p.believes))}</span>`);
+    E.impairReasons(g, p).forEach((r) => { if (r !== 'is the Drunk') tags.push(`<span class="tag bad">${esc(r.replace(/^is /, ''))}</span>`); });
+    if (!p.alive) tags.push('<span class="tag">dead</span>');
+    return tags.join('');
+  }
+  function actor(p, charId) {
+    return `<div class="actor">${disc(charId || E.actsAs(p), 'md')}<div class="grow"><div class="who">${esc(p.name)}</div>
+      <div class="small muted">Seat ${seatNo(p.id)} · ${cl(charId || E.actsAs(p))}</div><div class="tags">${impairTags(p)}</div></div></div>`;
+  }
+  function impairNote(p) {
+    const g = G();
+    if (!E.impaired(g, p)) return '';
+    const why = p.char === 'drunk' ? 'they are really the Drunk' : 'they ' + E.impairReasons(g, p).map((r) => r.replace(/^is /, 'are ')).join(' and ');
+    return `<p class="note warn">This ability is not working: ${lk(why)}. Run the step as usual so nothing looks odd. What you show them may be false, and usually should be.</p>`;
+  }
+  /* A character name the Storyteller can tap for a reminder of what it does. */
+  function cl(id, label) {
+    return `<button class="clink c-${C(id).team}" data-act="char-info" data-char="${esc(id)}">${esc(label || cname(id))}</button>`;
+  }
+  let nameRe = null, nameKey = '', nameMap = {};
+  /* Turns every character name inside already-escaped, tag-free text into a tappable reminder. */
+  function linkNames(safe) {
+    const all = D.CHARACTERS.concat(ctx().custom || []).filter((c) => c.name);
+    const key = all.map((c) => c.id + ':' + c.name).join('|');
+    if (key !== nameKey) {
+      nameKey = key; nameMap = {};
+      const names = all.map((c) => { const n = esc(c.name); nameMap[n] = c.id; return n; }).sort((a, b) => b.length - a.length);
+      nameRe = new RegExp('(^|[^A-Za-z0-9])(' + names.map((n) => n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|') + ')(?![A-Za-z0-9])', 'g');
+    }
+    return safe.replace(nameRe, (m, pre, name) => `${pre}<button class="clink" data-act="char-info" data-char="${esc(nameMap[name])}">${name}</button>`);
+  }
+  const lk = (t) => linkNames(esc(t));
+  function wakeText(c) {
+    const special = { ravenkeeper: 'Wakes only on a night they are killed.', undertaker: 'Wakes on any night after an execution, except the first.', seamstress: 'Wakes each night until the ability has been used.' };
+    if (special[c.id]) return special[c.id];
+    const first = c.id.indexOf('x_') === 0 ? !!c.first : D.FIRST_NIGHT.indexOf(c.id) >= 0;
+    const other = c.id.indexOf('x_') === 0 ? !!c.other : D.OTHER_NIGHTS.indexOf(c.id) >= 0;
+    return first && other ? 'Wakes every night.' : other ? 'Wakes every night except the first.' : first ? 'Wakes on the first night only.' : 'Does not wake at night.';
+  }
+  const say = (t) => `<p class="say">${t}</p>`;
+  const todo = (t) => `<p class="do">${t}</p>`;
+
+  // ---------- tabs & frame ----------
+  function tabsFor() {
+    const g = G();
+    if (!g) return [['setup', 'Setup'], ['script', 'Script']];
+    if (g.phase === 'review') return [['deal', 'The deal'], ['script', 'Script']];
+    if (g.phase === 'reveal') return [];
+    const label = g.phase === 'night' ? 'Night ' + g.nightNum : g.phase === 'day' ? 'Day ' + g.dayNum : 'Result';
+    return [['town', 'Town'], ['phase', label], ['script', 'Script'], ['log', 'Log']];
+  }
+  function currentTab() {
+    const tabs = tabsFor().map((t) => t[0]);
+    if (!tabs.length) return 'reveal';
+    if (tabs.indexOf(S.ui.tab) < 0) S.ui.tab = tabs.indexOf('phase') >= 0 ? 'phase' : tabs[0];
+    return S.ui.tab;
+  }
+  function phasePill() {
+    const g = G();
+    if (!g) return '<span class="phase">Setup</span>';
+    if (g.phase === 'night') return `<span class="phase night">Night ${g.nightNum}</span>`;
+    if (g.phase === 'day') return `<span class="phase day">Day ${g.dayNum}</span>`;
+    if (g.phase === 'over') return '<span class="phase over">Game over</span>';
+    if (g.phase === 'reveal') return '<span class="phase">Handing out</span>';
+    return '<span class="phase">The deal</span>';
+  }
+
+  let lastView = '', lastSheet = '';
+  function render() {
+    if (!S) return;
+    const tab = currentTab();
+    const g = G();
+    const hidden = g && g.phase === 'reveal';
+    $('#top').innerHTML = `<span class="brand">Grimoire</span>${phasePill()}<span class="top-sp"></span>` +
+      (hidden ? '' : `<button class="icon-btn" data-act="undo" aria-label="Undo last action" ${undoStack.length ? '' : 'disabled'}>↶</button>
+       <button class="icon-btn" data-act="menu" aria-label="Menu">☰</button>`);
+    const tabs = tabsFor();
+    $('#tabs').style.display = tabs.length ? '' : 'none';
+    $('#tabs').innerHTML = tabs.map((t) => `<button class="tab ${t[0] === tab ? 'on' : ''}" data-act="tab" data-t="${t[0]}">${esc(t[1])}</button>`).join('');
+
+    const main = $('#main');
+    const key = tab + ':' + (g ? g.phase + (g.night ? g.night.stepId : '') : '') + ':' + (tab === 'script' ? U.scriptTab : '');
+    const keep = key === lastView ? main.scrollTop : 0;
+    let body = '';
+    if (tab === 'setup') body = vSetup();
+    else if (tab === 'deal') body = vDeal();
+    else if (tab === 'reveal') body = vReveal();
+    else if (tab === 'town') body = vTown();
+    else if (tab === 'phase') body = g.phase === 'night' ? vNight() : g.phase === 'day' ? vDay() : vOver();
+    else if (tab === 'script') body = vScript();
+    else if (tab === 'log') body = vLog();
+    main.innerHTML = (hidden ? '' : banners()) + body;
+    main.scrollTop = keep;
+    lastView = key;
+    if (tab === 'phase' && g && g.phase === 'night') {
+      const on = main.querySelector('.stp.on');
+      if (on && on.scrollIntoView) on.scrollIntoView({ block: 'nearest', inline: 'center' });
+    }
+    renderSheet();
+    renderCard();
+    tickTimer();
+  }
+  function softRender() {
+    const a = document.activeElement;
+    if (a && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName)) { setTimeout(softRender, 1200); return; }
+    render();
+  }
+  function banners() {
+    const g = G();
+    let out = '';
+    if (U.remote) {
+      out += `<div class="banner"><b>A newer saved game was found from another device.</b>
+        <div class="btns"><button class="btn primary sm" data-act="remote-load">Load it</button><button class="btn sm" data-act="remote-skip">Keep this one</button></div></div>`;
+    }
+    if (g && g.pendingWin && g.phase !== 'over') {
+      const w = g.pendingWin;
+      out += `<div class="banner ${w.team}"><p class="eyebrow">The game looks finished</p><h3>${w.team === 'good' ? 'Good wins?' : 'Evil wins?'}</h3><p>${lk(w.reason)}</p>
+        <div class="btns"><button class="btn primary" data-act="win-yes">End the game: ${w.team === 'good' ? 'good' : 'evil'} wins</button><button class="btn" data-act="win-no">Keep playing</button></div></div>`;
+    }
+    return out;
+  }
+
+  // ---------- setup ----------
+  function distGrid(arr, exp) {
+    return `<div class="dist">${ALL_TEAMS.map((t, i) => `<div class="c-${t}"><b class="num">${arr[i]}${exp && exp[i] !== arr[i] ? '<small class="c-warn"> /' + exp[i] + '</small>' : ''}</b><span>${arr[i] === 1 ? D.TEAMS[t].name : D.TEAMS[t].plural}</span></div>`).join('')}</div>`;
+  }
+  function vSetup() {
+    const st = S.setup, dist = D.DIST[st.count];
+    const ids = E.scriptIds(st), by = E.scriptByTeam({ custom: st.custom }, ids);
+    const check = E.rollBag({ count: st.count, script: ids, custom: st.custom, rng: E.mulberry32(7) });
+    let rows = '';
+    for (let i = 0; i < st.count; i++) {
+      rows += `<div class="li"><span class="seat">${i + 1}</span><input type="text" id="name-${i}" class="grow" data-in="name" data-i="${i}" value="${esc(st.names[i] || '')}" placeholder="Player ${i + 1}" maxlength="20" autocomplete="off" autocapitalize="words" enterkeyhint="next" aria-label="Name for seat ${i + 1}">
+        <button class="mini" data-act="move" data-i="${i}" data-d="-1" ${i === 0 ? 'disabled' : ''} aria-label="Move up">↑</button>
+        <button class="mini" data-act="move" data-i="${i}" data-d="1" ${i === st.count - 1 ? 'disabled' : ''} aria-label="Move down">↓</button></div>`;
+    }
+    return `<div><p class="eyebrow">New game</p><h2>Who is at the table tonight?</h2></div>
+    <div class="card">
+      <div class="row"><div class="grow"><h3>Players</h3><p class="small muted">5 to 15, not counting you.</p></div>
+        <div class="stepper"><button data-act="count" data-d="-1" aria-label="One fewer player" ${st.count <= D.MIN_PLAYERS ? 'disabled' : ''}>−</button><span class="val num" id="count-val">${st.count}</span><button data-act="count" data-d="1" aria-label="One more player" ${st.count >= D.MAX_PLAYERS ? 'disabled' : ''}>+</button></div></div>
+      ${distGrid(dist)}
+      <p class="note">${st.count < 7 ? 'With 5 or 6 players, the Minion and Demon are not told who each other are, and the Demon gets no bluffs.' : 'On the first night the evil team learns who each other are, and the Demon is shown three characters that are safe to claim.'}
+      ${ids.indexOf('fanggu') >= 0 ? ' If the Fang Gu is drawn, one Townsfolk is swapped for an extra Outsider.' : ''}</p>
+    </div>
+    <div class="card">
+      <div><h3>Seating</h3><p class="small muted">Seat 1 can be anyone. Carry on clockwise around the circle.</p></div>
+      <div class="list">${rows}</div>
+      <div class="btns"><button class="btn sm" data-act="shuffle-seats">Shuffle the seating</button></div>
+    </div>
+    <div class="card">
+      <div class="row"><div class="grow"><h3>Script</h3><p class="small muted">${plural(ids.length, 'character')} to draw from</p></div><button class="btn sm" data-act="edit-script">View and edit</button></div>
+      ${distGrid(ALL_TEAMS.map((t) => by[t].length))}
+      ${check.error ? `<p class="note bad">${esc(check.error)}</p>` : ''}
+    </div>
+    <div class="foot"><button class="btn primary" data-act="deal" ${check.error ? 'disabled' : ''}>Deal the characters</button></div>`;
+  }
+
+  // ---------- the deal (review) ----------
+  function playerLine(p) {
+    const g = G(), c = C(p.char), bits = [];
+    if (p.char === 'drunk') bits.push('thinks they are the ' + cname(p.believes));
+    if (E.hasMark(p, 'redherring')) bits.push('red herring');
+    return `<span class="t1">${esc(p.name)}</span><span class="t2">${cl(c.id)}${bits.length ? ' · ' + lk(bits.join(' · ')) : ''}</span>`;
+  }
+  function vDeal() {
+    const g = G(), exp = E.expectedCounts(g), act = E.actualCounts(g), warn = E.validateSetup(g);
+    const herring = g.players.filter((p) => E.hasMark(p, 'redherring'))[0];
+    const drunk = g.players.filter((p) => p.char === 'drunk')[0];
+    const hasFT = g.players.some((p) => p.char === 'fortuneteller');
+    return `<div><p class="eyebrow">For your eyes only</p><h2>The deal</h2></div>
+    <div class="card">${distGrid(ALL_TEAMS.map((t) => act[t]), ALL_TEAMS.map((t) => exp[t]))}
+      ${warn.map((w) => `<p class="note warn">${esc(w)}</p>`).join('')}
+      <div class="list">${g.players.map((p, i) => `<div class="li tap" role="button" tabindex="0" data-act="sheet-char" data-pid="${p.id}"><span class="seat">${i + 1}</span>${disc(p.char, 'sm')}<span class="grow stack" style="gap:1px">${playerLine(p)}</span><span class="chev">swap ›</span></div>`).join('')}</div>
+      <p class="small muted">Tap a character's name to see what it does. Tap anywhere else on a row to swap that player's character by hand.</p>
+      <div class="btns"><button class="btn sm" data-act="reroll">Deal again</button><button class="btn sm" data-act="reseat">Same characters, new seats</button></div>
+    </div>
+    <div class="card"><h3>Extras the app set up</h3>
+      <div class="list">
+      ${g.count >= 7 ? `<div class="li" style="align-items:flex-start"><span class="grow stack" style="gap:6px"><span class="t1">Demon bluffs</span><span class="t2">Three good characters that are not in play. The Demon sees these on night one.</span>
+        <span class="stack" style="gap:4px">${g.bluffs.map((b, i) => `<span class="row">${disc(b, 'sm')}<span class="grow">${cl(b)}</span><button class="btn sm" data-act="sheet-bluff" data-i="${i}">Change</button></span>`).join('') || '<span class="muted small">None available</span>'}</span></span></div>`
+      : '<div class="li"><span class="grow"><span class="t1">No Demon bluffs</span><br><span class="t2">Games of 5 or 6 skip them.</span></span></div>'}
+      ${hasFT ? `<button class="li" data-act="sheet-herring"><span class="grow stack" style="gap:1px"><span class="t1">Fortune Teller's red herring</span><span class="t2">${herring ? esc(herring.name) + ' reads as a Demon to the Fortune Teller' : 'Not set'}</span></span><span class="chev">›</span></button>` : ''}
+      ${drunk ? `<div class="li tap" role="button" tabindex="0" data-act="sheet-believes" data-pid="${drunk.id}"><span class="grow stack" style="gap:1px"><span class="t1">The Drunk's false character</span><span class="t2">${esc(drunk.name)} will be told they are the ${cl(drunk.believes)}</span></span><span class="chev">change ›</span></div>` : ''}
+      </div>
+    </div>
+    <div class="stack">
+      <button class="btn primary block col" data-act="start-reveal">Hand out characters<span class="sub">Pass the phone around; each player sees only their own</span></button>
+      <button class="btn block col" data-act="begin-night1">Skip to Night 1<span class="sub">You have told everyone another way</span></button>
+      <button class="btn ghost block sm" data-act="to-setup">Back to setup</button>
+    </div>`;
+  }
+
+  // ---------- handing out characters ----------
+  function vReveal() {
+    const g = G(), n = g.players.length, i = g.revealIdx;
+    if (i >= n) {
+      return `<div class="reveal"><p class="eyebrow">All ${n} players have seen their character</p><h2>Hand the phone back to the Storyteller</h2>
+        <button class="btn primary block" data-act="begin-night1">Storyteller: start Night 1</button>
+        <button class="btn ghost sm" data-act="reveal-restart">Go through the players again</button></div>`;
+    }
+    const p = g.players[i];
+    if (!U.reveal) {
+      return `<div class="reveal"><p class="eyebrow">Player ${i + 1} of ${n} · Seat ${i + 1}</p><p class="muted">Pass the phone to</p><div class="name">${esc(p.name)}</div>
+        <p class="muted">Make sure nobody else can see the screen.</p>
+        <button class="btn primary block" data-act="reveal-show">I am ${esc(p.name)}. Show my character</button>
+        <div class="btns">${i > 0 ? '<button class="btn ghost sm" data-act="reveal-back">Previous player</button>' : ''}<button class="btn ghost sm" data-act="reveal-skip">Storyteller: stop handing out</button></div></div>`;
+    }
+    const c = C(E.actsAs(p));
+    const align = p.char === 'drunk' ? 'good' : p.align;
+    return `<div class="reveal"><p class="eyebrow">${esc(p.name)}, you are the</p>${disc(c.id, 'lg')}<div class="name">${esc(c.name)}</div>
+      <div class="row wrap" style="justify-content:center">${teamPill(c.team)}<span class="pill c-${align}">You are ${align}</span></div>
+      <p style="max-width:32ch">${esc(c.ability)}</p>
+      <p class="muted small">Remember it and keep it secret.</p>
+      <button class="btn primary block" data-act="reveal-hide">Hide it${i + 1 < n ? ' and pass to ' + esc(g.players[i + 1].name) : ''}</button></div>`;
+  }
+
+  // ---------- town square ----------
+  function ellipsePoints(n, rx, ry) {
+    const M = 720, pts = [], len = [0];
+    for (let i = 0; i <= M; i++) {
+      const t = -Math.PI / 2 + 2 * Math.PI * i / M;
+      pts.push([rx * Math.cos(t), ry * Math.sin(t)]);
+      if (i) len.push(len[i - 1] + Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]));
+    }
+    const out = [];
+    let j = 0;
+    for (let k = 0; k < n; k++) {
+      const target = len[M] * k / n;
+      while (j < M - 1 && len[j + 1] < target) j++;
+      const f = (target - len[j]) / ((len[j + 1] - len[j]) || 1);
+      out.push([pts[j][0] + (pts[j + 1][0] - pts[j][0]) * f, pts[j][1] + (pts[j + 1][1] - pts[j][1]) * f]);
+    }
+    return out;
+  }
+  const PIPS = { poisoned: 'P', drunk: 'D', protected: 'S', cursed: 'W', redherring: 'R', custom: '•' };
+  const PIP_NAMES = { poisoned: 'Poisoned', drunk: 'Drunk', protected: 'Safe from the Demon tonight', cursed: 'Witch-cursed', redherring: 'Red herring', custom: 'Your own note', told: 'Needs to be told their new role' };
+  function currentActors() {
+    const g = G();
+    if (!g || g.phase !== 'night') return [];
+    const id = g.night.stepId;
+    if (id === 'minioninfo') return g.players.filter((p) => E.teamOf(g, p.char) === 'minion').map((p) => p.id);
+    if (id === 'demoninfo') return g.players.filter((p) => E.teamOf(g, p.char) === 'demon').map((p) => p.id);
+    const a = stepActor(id);
+    return a ? [a.id] : [];
+  }
+  function vTown() {
+    const g = G(), n = g.players.length, pub = S.ui.townView === 'pub';
+    const main = $('#main');
+    const W = Math.max(280, Math.min((main && main.clientWidth) || 390, 560) - 32);
+    const size = n <= 7 ? 64 : n <= 9 ? 58 : n <= 11 ? 54 : n <= 13 ? 50 : 46;
+    // Space tokens evenly along an oval that is tall enough for every label to clear its neighbours.
+    const boxH = size + 34, need = Math.max(boxH + 2, 84), rx = W / 2 - 40;
+    const k = n * need / (2 * Math.PI);
+    const ry = Math.max(rx * 1.02, Math.sqrt(Math.max(0, 2 * k * k - rx * rx)));
+    const H = Math.round(2 * ry + boxH + 6);
+    const pts = ellipsePoints(n, rx, ry);
+    const nd = E.noDashiiTargets(g), acting = currentActors();
+    const used = {};
+    const toks = g.players.map((p, i) => {
+      const c = C(p.char);
+      let pips = '';
+      if (!pub) {
+        const kinds = [];
+        p.reminders.forEach((r) => { if (kinds.indexOf(r.kind) < 0) kinds.push(r.kind); });
+        if (nd.indexOf(p.id) >= 0 && kinds.indexOf('poisoned') < 0) kinds.push('poisoned');
+        if (p.needsTold) kinds.push('told');
+        kinds.forEach((k) => { used[k] = true; });
+        pips = kinds.length ? `<span class="pips">${kinds.map((k) => `<span class="pip ${k}">${k === 'told' ? '!' : (PIPS[k] || '•')}</span>`).join('')}</span>` : '';
+      }
+      const vote = p.alive ? '' : `<span class="vote-pip ${p.ghostVote ? '' : 'spent'}">vote</span>`;
+      const label = pub ? '' : `<span class="cn">${esc(c.name)}${p.char === 'drunk' ? ' (' + esc(cname(p.believes)) + ')' : ''}</span>`;
+      const inner = pub ? `<span class="seatn">${i + 1}</span>` : `<span class="ico">${esc(c.icon)}</span>`;
+      return `<button class="tok ${pub ? '' : 't-' + c.team} ${p.alive ? '' : 'dead'} ${!pub && acting.indexOf(p.id) >= 0 ? 'acting' : ''}" style="left:${(W / 2 + pts[i][0]).toFixed(1)}px;top:${(H / 2 + pts[i][1]).toFixed(1)}px" data-act="player" data-pid="${p.id}" aria-label="${esc(p.name)}${pub ? '' : ', ' + esc(c.name)}${p.alive ? '' : ', dead'}">
+        <span class="disc" style="--s:${size}px">${inner}${pips}${vote}</span><span class="pn">${esc(p.name)}</span>${label}</button>`;
+    }).join('');
+    const aliveN = E.alive(g).length;
+    const title = g.phase === 'night' ? 'Night ' + g.nightNum : g.phase === 'day' ? 'Day ' + g.dayNum : (g.winner === 'good' ? 'Good won' : 'Evil won');
+    const cta = g.phase === 'night' ? `Tonight: ${esc(stepTitle(g.night.stepId))}` : g.phase === 'day' ? 'Go to today' : 'See the result';
+    const legend = Object.keys(used).map((k) => `<span><span class="pip ${k}">${k === 'told' ? '!' : PIPS[k]}</span>${PIP_NAMES[k]}</span>`).join('');
+    return `<div class="seg" role="group" aria-label="Who is looking"><button class="${pub ? '' : 'on'}" data-act="town-view" data-v="st">Storyteller view</button><button class="${pub ? 'on' : ''}" data-act="town-view" data-v="pub">Safe to show players</button></div>
+      <div class="ring-wrap" style="width:${W}px;height:${H}px">${toks}
+        <div class="ring-mid" style="max-width:${W - 2 * (size + 44)}px"><span class="big">${title}</span>
+        <span class="small muted num">${aliveN} alive · ${n - aliveN} dead${g.phase === 'day' ? '<br>' + E.votesNeeded(g) + ' votes to execute' : ''}</span>
+        <button class="btn primary sm" data-act="tab" data-t="phase">${cta}</button></div></div>
+      ${pub ? '<p class="small muted center">Characters and reminders are hidden. Dead players show whether their one ghost vote is left.</p>' : `
+      ${legend ? `<div class="legend">${legend}</div>` : ''}
+      ${g.count >= 7 && g.bluffs.length ? `<p class="small muted">Demon bluffs: ${listAnd(g.bluffs.map((b) => cl(b)))}.</p>` : ''}
+      <p class="small muted">Tap a token to see what that character does, mark a death, add a reminder or change a character.</p>`}`;
+  }
+
+  // ---------- night ----------
+  function stepTitle(id) {
+    const fixed = { dusk: 'Dusk', minioninfo: 'Minion info', demoninfo: 'Demon info', 'told-pre': 'New role', 'told-post': 'New role', dawn: 'Dawn' };
+    return fixed[id] || cname(id);
+  }
+  function stepActor(id) {
+    const g = G();
+    if (!g || !g.night) return null;
+    if (id === 'ravenkeeper') return E.holders(g, 'ravenkeeper').filter((p) => g.night.deaths.indexOf(p.id) >= 0)[0] || null;
+    if (['dusk', 'dawn', 'minioninfo', 'demoninfo', 'told-pre', 'told-post'].indexOf(id) >= 0) return null;
+    return E.livingHolder(g, id);
+  }
+  function toldBlock() {
+    const g = G();
+    const list = g.players.filter((p) => p.needsTold && p.alive);
+    if (!list.length) return '';
+    return `<div class="stack">${list.map((p) => `<div class="card flat"><p><b>${esc(p.name)}</b> is now the ${cl(p.char)} and does not know it yet. Wake them and show them.</p>
+      <div class="btns"><button class="btn primary sm" data-act="card-youare" data-pid="${p.id}">Show ${esc(p.name)} the card</button><button class="btn sm" data-act="told" data-pid="${p.id}">They know now</button></div></div>`).join('')}</div>`;
+  }
+  const whatLink = (id) => `<p class="small" style="margin-top:-6px">${cl(id, 'What does the ' + cname(id) + ' do?')}</p>`;
+  function numberStep(id, p, truth, max, lines, question) {
+    const st = peek(id), val = st.val === undefined ? truth : st.val;
+    return `${actor(p)}${impairNote(p)}${todo('Wake ' + esc(p.name) + ' and show them a number.')}
+      ${lines.map((l) => `<p class="note">${lk(l)}</p>`).join('')}
+      <div class="answer"><button class="mini" data-act="num" data-step="${id}" data-d="-1" data-truth="${truth}" data-max="${max}" aria-label="Lower">−</button><span class="val num">${val}</span><button class="mini" data-act="num" data-step="${id}" data-d="1" data-truth="${truth}" data-max="${max}" aria-label="Higher">+</button></div>
+      <p class="small center ${val === truth ? 'c-ok' : 'c-warn'}">${val === truth ? 'This is the true answer.' : 'The true answer is ' + truth + '. You are about to show a false number.'}</p>
+      <button class="btn primary block" data-act="card-num" data-val="${val}" data-title="${esc(question)}">Show ${esc(p.name)} the number</button>
+      ${todo('Then put them back to sleep.')}`;
+  }
+  function choiceStep(id, p, cfg) {
+    const st = peek(id), g = G();
+    if (st.done) {
+      return `${actor(p)}<p class="note ${st.effective ? 'ok' : 'warn'}">${lk(st.text)}</p>${todo('Put ' + esc(p.name) + ' back to sleep.')}
+        <button class="btn sm" data-act="rechoose" data-step="${id}">They changed their mind</button>`;
+    }
+    const sel = st.sel[0] ? P(st.sel[0]) : null;
+    return `${actor(p)}${impairNote(p)}${cfg.pre || ''}${todo('Wake ' + esc(p.name) + '. ' + cfg.ask)}
+      ${picksGrid(id, { max: 1, exclude: cfg.exclude })}
+      <button class="btn primary block" data-act="choice-confirm" data-step="${id}" ${sel ? '' : 'disabled'}>${sel ? esc(cfg.verb + ' ' + sel.name) : 'Tap the player they point at'}</button>`;
+  }
+  function renderStep(id) {
+    const g = G(), night = g.night, first = g.nightNum === 1;
+    const structural = ['dusk', 'dawn', 'minioninfo', 'demoninfo', 'told-pre', 'told-post'].indexOf(id) >= 0;
+    let p = stepActor(id);
+    const saved = peek(id);
+    if (saved.actor && (saved.done || !p)) p = P(saved.actor) || p;
+    if (!p && !structural) return `<h2>${esc(stepTitle(id))}</h2><p class="note">No one needs to wake for this step any more. Go on to the next one.</p>`;
+    switch (id) {
+      case 'dusk':
+        if (first) {
+          return `<h2>Dusk</h2>${say('Night falls on the town. Everyone, close your eyes, and keep them closed until I tap you or the sun comes up.')}
+            ${todo('Wait until every eye is shut.')}${todo('You will wake players one at a time by tapping them, and talk only in gestures.')}
+            ${g.count < 7 ? '<p class="note">With ' + g.count + ' players, the Minion and Demon are not introduced to each other, and there are no Demon bluffs.</p>' : ''}`;
+        }
+        return `<h2>Dusk</h2>${say('Night falls again. Everyone, close your eyes.')}
+          ${todo('Yesterday\'s poison and curses have worn off. The app has cleared them.')}
+          ${g.lastExecuted && g.lastExecuted.dayNum === g.nightNum - 1 ? todo(esc(P(g.lastExecuted.pid).name) + ' was executed today.') : todo('No one was executed today.')}`;
+      case 'minioninfo': {
+        const ms = g.players.filter((q) => E.teamOf(g, q.char) === 'minion');
+        const ds = g.players.filter((q) => E.teamOf(g, q.char) === 'demon');
+        return `<h2>Minion info</h2><div class="stack">${ms.map((m) => actor(m)).join('')}</div>
+          ${todo('Wake ' + (ms.length > 1 ? 'all the Minions together so they see each other' : esc(ms[0].name)) + '.')}
+          <button class="btn primary block" data-act="card-demon">Show: this is the Demon</button>
+          ${todo('The Demon is ' + esc(listAnd(ds.map((d) => d.name))) + '. Point them out as well if you like.')}${todo('Put the Minions back to sleep.')}`;
+      }
+      case 'demoninfo': {
+        const ds = g.players.filter((q) => E.teamOf(g, q.char) === 'demon');
+        const ms = g.players.filter((q) => E.teamOf(g, q.char) === 'minion');
+        return `<h2>Demon info</h2>${ds.map((d) => actor(d)).join('')}
+          ${todo('Wake ' + esc(ds[0].name) + '.')}
+          <button class="btn primary block" data-act="card-minions">Show: these are your Minions</button>
+          <button class="btn primary block" data-act="card-bluffs">Show: these characters are not in play</button>
+          ${todo('Minions: ' + esc(listAnd(ms.map((m) => m.name)) || 'none') + '. Bluffs: ' + (listAnd(g.bluffs.map((b) => cl(b))) || 'none') + '.')}${todo('Put the Demon back to sleep.')}`;
+      }
+      case 'poisoner':
+        return `<h2>Poisoner</h2>` + choiceStep(id, p, { ask: 'They point at a player to poison.', verb: 'Poison' });
+      case 'nun':
+        return `<h2>Nun</h2>` + choiceStep(id, p, { ask: 'They point at another player to keep safe from the Demon tonight.', verb: 'Protect', exclude: [p.id] });
+      case 'witch':
+        return `<h2>Witch</h2>` + choiceStep(id, p, { ask: 'They point at a player to curse. If that player nominates tomorrow, they die.', verb: 'Curse',
+          pre: E.alive(g).length <= 3 ? '<p class="note warn">Only 3 players are alive, so the Witch has lost this ability. You can skip this step.</p>' : '' });
+      case 'told-pre': case 'told-post':
+        return `<h2>A new role</h2>${toldBlock() || '<p class="note ok">Everyone knows who they are.</p>'}`;
+      case 'imp': case 'fanggu': case 'nodashii': {
+        const st = peek(id);
+        let head = `<h2>${esc(cname(id))}</h2>${actor(p, id)}`;
+        if (id === 'nodashii') {
+          const nd = E.noDashiiTargets(g).map((x) => P(x).name);
+          head += `<p class="note">Poisoned by the ${cl('nodashii')} right now: ${esc(listAnd(nd) || 'no one')}. This follows the nearest Townsfolk on each side, dead or alive.</p>`;
+        }
+        if (id === 'fanggu') head += `<p class="note">${g.flags.fangJumped ? 'The Fang Gu has already jumped once. Outsiders now die like anyone else.' : 'If they attack an Outsider, that player becomes the Fang Gu and this one dies.'}</p>`;
+        if (st.done) {
+          return `${head}<p class="note ok">${lk(st.text)}</p>${toldBlock()}${todo('Put them back to sleep.')}
+            <button class="btn sm" data-act="undo">Undo the last step</button>`;
+        }
+        let out = `${head}${impairNote(p)}${todo('Wake ' + esc(p.name) + '. They point at a player to kill.')}${picksGrid(id, { max: 1 })}`;
+        if (st.sel.length === 1) {
+          const plan = E.planDemonKill(g, p.id, st.sel[0]);
+          if (st.bounce) {
+            const b = peek(id + ':b');
+            out += `<h3>Who dies instead of the Mayor?</h3>${picksGrid(id + ':b', { max: 1, exclude: [st.sel[0]], aliveOnly: true })}
+              <div class="btns"><button class="btn primary" data-act="bounce-confirm" data-step="${id}" ${b.sel.length ? '' : 'disabled'}>${b.sel.length ? esc(P(b.sel[0]).name) + ' dies instead' : 'Choose a player'}</button><button class="btn" data-act="bounce-cancel" data-step="${id}">Back</button></div>`;
+          } else {
+            out += `<h3>What happens</h3><div class="stack">${plan.options.map((o, i) => `<button class="opt ${i === 0 ? 'rec' : ''}" data-act="kill-opt" data-step="${id}" data-i="${i}"><b>${esc(o.label)}</b>${o.detail ? `<span class="small">${esc(o.detail)}</span>` : ''}</button>`).join('')}</div>`;
+          }
+        }
+        return out;
+      }
+      case 'ravenkeeper': {
+        const st = peek(id);
+        let out = `<h2>Ravenkeeper</h2>${actor(p)}${impairNote(p)}${todo(esc(p.name) + ' died tonight. Wake them. They point at any player.')}${picksGrid(id, { max: 1 })}`;
+        if (st.sel.length) {
+          const t = P(st.sel[0]), show = st.show || t.char;
+          out += `<p class="note">${esc(t.name)} is the ${cl(t.char)}.${t.char === 'recluse' ? ' The Recluse may register as a Minion or Demon.' : ''}</p>
+            <label class="field" for="rk-show">Character to show${charSelect('rk-show', show, ALL_TEAMS, 'set-show:' + id)}</label>${whatLink(show)}
+            <button class="btn primary block" data-act="card-char" data-char="${esc(show)}" data-title="${esc(t.name)} is the">Show ${esc(p.name)} the character</button>`;
+        }
+        return out + todo('Then put them back to sleep.');
+      }
+      case 'empath': {
+        const info = E.empathInfo(g, p.id);
+        const ns = info.neighbors.map((x) => P(x).name);
+        return `<h2>Empath</h2>` + numberStep(id, p, info.count, 2, ['Living neighbours: ' + listAnd(ns) + '.'].concat(info.notes), 'Evil neighbours');
+      }
+      case 'oracle': {
+        const info = E.oracleInfo(g);
+        return `<h2>Oracle</h2>` + numberStep(id, p, info.count, Math.max(info.dead, 1), [plural(info.dead, 'player is', 'players are') + ' dead.'].concat(info.notes), 'Dead players who are evil');
+      }
+      case 'fortuneteller': {
+        const st = peek(id);
+        const herring = g.players.filter((q) => E.hasMark(q, 'redherring'))[0];
+        let out = `<h2>Fortune Teller</h2>${actor(p)}${impairNote(p)}${todo('Wake ' + esc(p.name) + '. They point at two players.')}
+          ${herring && p.char === 'fortuneteller' ? `<p class="note">Red herring: ${esc(herring.name)}.</p>` : ''}${picksGrid(id, { max: 2 })}`;
+        if (st.sel.length === 2) {
+          const info = E.fortuneInfo(g, st.sel);
+          out += `<p class="note ${info.yes ? 'bad' : 'ok'}">True answer: <b>${info.yes ? 'YES' : 'NO'}</b>. ${lk(info.reasons.join(' ') || 'Neither is a Demon or the red herring.')} ${lk(info.notes.join(' '))}</p>
+            <div class="btns"><button class="btn ${info.yes ? 'primary' : ''}" data-act="card-yn" data-val="YES" data-title="Is one of them a Demon?">Nod: show YES</button>
+            <button class="btn ${info.yes ? '' : 'primary'}" data-act="card-yn" data-val="NO" data-title="Is one of them a Demon?">Shake: show NO</button></div>`;
+        }
+        return out + todo('Then put them back to sleep.');
+      }
+      case 'undertaker': {
+        const st = peek(id), ex = g.lastExecuted, t = P(ex.pid), show = st.show || ex.char;
+        return `<h2>Undertaker</h2>${actor(p)}${impairNote(p)}${todo('Wake ' + esc(p.name) + ' and show them who died by execution today.')}
+          <p class="note">${esc(t.name)} was executed. They were the ${cl(ex.char)}.${ex.char === 'recluse' ? ' The Recluse may register as a Minion or Demon.' : ''}</p>
+          <label class="field" for="ut-show">Character to show${charSelect('ut-show', show, ALL_TEAMS, 'set-show:' + id)}</label>${whatLink(show)}
+          <button class="btn primary block" data-act="card-char" data-char="${esc(show)}" data-title="Executed today: the">Show ${esc(p.name)} the character</button>${todo('Then put them back to sleep.')}`;
+      }
+      case 'dreamer': {
+        const st = peek(id);
+        let out = `<h2>Dreamer</h2>${actor(p)}${impairNote(p)}${todo('Wake ' + esc(p.name) + '. They point at another player.')}${picksGrid(id, { max: 1, exclude: [p.id] })}`;
+        if (st.sel.length && st.good && st.evil) {
+          const t = P(st.sel[0]);
+          out += `<p class="note">${esc(t.name)} is the ${cl(t.char)}. Show one good and one evil character; one of the two should be right.</p>
+            <label class="field" for="dr-good">Good character${charSelect('dr-good', st.good, ['townsfolk', 'outsider'], 'set-field:' + id + ':good')}</label>${whatLink(st.good)}
+            <label class="field" for="dr-evil">Evil character${charSelect('dr-evil', st.evil, ['minion', 'demon'], 'set-field:' + id + ':evil')}</label>${whatLink(st.evil)}
+            <button class="btn primary block" data-act="card-two" data-a="${esc(st.good)}" data-b="${esc(st.evil)}" data-title="${esc(t.name)} is one of these">Show ${esc(p.name)} both characters</button>`;
+        }
+        return out + todo('Then put them back to sleep.');
+      }
+      case 'seamstress': {
+        const st = peek(id);
+        if (p.used.seamstress) return `<h2>Seamstress</h2>${actor(p)}<p class="note ok">${esc(p.name)} has now used this ability. Put them back to sleep.</p>`;
+        let out = `<h2>Seamstress</h2>${actor(p)}${impairNote(p)}${todo('Wake ' + esc(p.name) + '. This works once per game. If they shake their head, they are saving it: go to the next step.')}
+          ${todo('If they want to use it, they point at two other players.')}${picksGrid(id, { max: 2, exclude: [p.id] })}`;
+        if (st.sel.length === 2) {
+          const info = E.seamstressInfo(g, st.sel);
+          out += `<p class="note">True answer: <b>${info.same ? 'the same' : 'different'}</b> alignment. ${lk(info.notes.join(' '))}</p>
+            <div class="btns"><button class="btn ${info.same ? 'primary' : ''}" data-act="seam" data-val="SAME">Nod: show SAME</button>
+            <button class="btn ${info.same ? '' : 'primary'}" data-act="seam" data-val="DIFFERENT">Shake: show DIFFERENT</button></div>
+            <p class="small muted">Showing an answer uses up the ability.</p>`;
+        }
+        return out;
+      }
+      case 'dawn': {
+        const names = night.deaths.map((x) => P(x).name);
+        return `<h2>Dawn</h2>${say('The sun rises. Everyone, open your eyes.' + (names.length ? ' Last night, ' + esc(listAnd(names)) + ' died.' : ' No one died in the night.'))}
+          ${toldBlock()}
+          ${names.length ? todo('Do not say how they died or what they were. Dead players still talk, and each keeps one vote for the rest of the game.') : ''}
+          ${first ? todo('Day one: give the town a few minutes to talk before you open nominations.') : ''}`;
+      }
+      default: {
+        const c = C(id);
+        return `<h2>${esc(c.name)}</h2>${actor(p)}${impairNote(p)}<p>${esc(c.ability)}</p>${todo('Wake ' + esc(p.name) + ' and run this ability. Use reminders on the Town tab to keep track of anything it changes.')}`;
+      }
+    }
+  }
+  function vNight() {
+    const g = G(), night = g.night;
+    const steps = E.nightSteps(g);
+    if (steps.indexOf(night.stepId) < 0) steps.push(night.stepId);
+    const order = E.nightOrder(g);
+    steps.sort((a, b) => order.indexOf(a) - order.indexOf(b));
+    const curIdx = order.indexOf(night.stepId);
+    const shown = steps.filter((s) => s === night.stepId || night.done[s] || order.indexOf(s) > curIdx || s.indexOf('told-') !== 0);
+    const next = E.nextStep(g), prev = E.prevStep(g);
+    return `<div class="steps">${shown.map((s) => `<button class="stp ${s === night.stepId ? 'on' : night.done[s] ? 'done' : ''}" data-act="night-goto" data-id="${esc(s)}">${night.done[s] && s !== night.stepId ? '✓ ' : ''}${esc(stepTitle(s))}</button>`).join('')}</div>
+      <div class="card">${renderStep(night.stepId)}</div>
+      <div class="foot">${prev ? '<button class="btn back" data-act="night-prev" aria-label="Previous step">‹ Back</button>' : ''}
+      ${night.stepId === 'dawn' ? `<button class="btn primary" data-act="start-day">Start Day ${g.nightNum}</button>` : `<button class="btn primary" data-act="night-next">Next: ${esc(stepTitle(next || 'dawn'))}</button>`}</div>`;
+  }
+
+  // ---------- day ----------
+  function fmtTime(sec) { sec = Math.max(0, Math.ceil(sec)); return Math.floor(sec / 60) + ':' + String(sec % 60).padStart(2, '0'); }
+  function timerLeft() { const t = U.timer; return t.end ? (t.end - Date.now()) / 1000 : t.left; }
+  function tickTimer() {
+    const el = document.getElementById('timer');
+    const t = U.timer;
+    if (t.end && timerLeft() <= 0) {
+      t.end = null; t.left = 0;
+      if (!t.rang) { t.rang = true; toast('Time is up.'); if (el) render(); return; }
+    }
+    if (el) { el.textContent = fmtTime(timerLeft()); el.classList.toggle('out', timerLeft() <= 0); }
+  }
+  function nomLine(nm) {
+    const by = P(nm.by).name, on = P(nm.on).name;
+    const res = { open: '<span class="c-warn">vote not finished</span>', block: `<span class="c-brass">${nm.count} votes · about to die</span>`, tie: `${nm.count} votes · tied, no one is about to die`, fail: `${nm.count} ${nm.count === 1 ? 'vote' : 'votes'} · not enough`, cancelled: 'withdrawn', nun: `<span class="c-brass">the Nun's power executed ${esc(by)}</span>` }[nm.result];
+    return `<div class="li"><span class="grow stack" style="gap:1px"><span class="t1">${esc(by)} → ${esc(on)}</span><span class="t2">${res}</span></span>
+      ${nm.result === 'open' ? `<button class="btn sm primary" data-act="nom-resume" data-id="${nm.id}">Take the vote</button>` : ''}</div>`;
+  }
+  function vDay() {
+    const g = G(), day = g.day, aliveN = E.alive(g).length, need = E.votesNeeded(g);
+    const deaths = (g.lastNightDeaths || []).map((x) => P(x).name);
+    const slayers = E.holders(g, 'slayer').filter((p) => p.alive && !p.used.slayer);
+    const artists = E.holders(g, 'artist').filter((p) => p.alive && !p.used.artist);
+    const t = U.timer;
+    if (day.ended) {
+      const ex = day.executed ? P(day.executed) : null;
+      return `<div><p class="eyebrow">Day ${g.dayNum} is over</p><h2>${ex ? esc(P(g.lastExecuted.pid).name) + ' was executed' : 'No one was executed'}</h2></div>
+        <div class="card">${say(ex ? esc(P(g.lastExecuted.pid).name) + ' has been executed. The day is over. Night falls: everyone, close your eyes.' : 'There is no execution today. Night falls: everyone, close your eyes.')}
+          ${ex && g.lastExecuted.pid !== day.executed ? `<p class="note warn">${esc(ex.name)} was voted out, but the Saboteur died in their place.</p>` : ''}
+          ${todo(aliveN + ' players are alive.')}</div>
+        <button class="btn primary block" data-act="start-night">Begin Night ${g.nightNum + 1}</button>`;
+    }
+    return `<div><p class="eyebrow">Day ${g.dayNum} · ${aliveN} alive</p><h2>${deaths.length ? esc(listAnd(deaths)) + ' died in the night' : 'No one died in the night'}</h2></div>
+      <div class="card"><div class="row"><div class="grow"><h3>Discussion</h3><p class="small muted">Let them talk, then call them back to the circle.</p></div><span class="timer" id="timer">${fmtTime(timerLeft())}</span></div>
+        <div class="btns"><button class="btn sm ${t.end ? '' : 'primary'}" data-act="timer-toggle">${t.end ? 'Pause' : 'Start'}</button>
+        ${[3, 5, 8].map((m) => `<button class="btn sm" data-act="timer-set" data-s="${m * 60}">${m} min</button>`).join('')}</div></div>
+      <div class="card"><div class="row"><div class="grow"><h3>Nominations</h3><p class="small muted">${need} ${need === 1 ? 'vote' : 'votes'} needed: half of the ${aliveN} living players, rounded up.</p></div></div>
+        ${say('Nominations are open. Who would you like to nominate?')}
+        ${day.block ? `<p class="note warn"><b>${esc(P(day.block.pid).name)}</b> is about to die with ${day.block.votes} votes. A later vote must beat that; a tie frees them.</p>` : day.high ? `<p class="note">No one is about to die. The vote to beat is ${day.high}.</p>` : ''}
+        ${day.noms.length ? `<div class="list">${day.noms.map(nomLine).join('')}</div>` : '<p class="small muted">Each living player may nominate once a day, and each player can be nominated once a day.</p>'}
+        <button class="btn primary block" data-act="nom-open">Open a nomination</button></div>
+      ${slayers.length || artists.length ? `<div class="card"><h3>Day abilities</h3>
+        ${slayers.map((p) => `<button class="btn block col" data-act="slayer-open" data-pid="${p.id}">${esc(p.name)} claims Slayer and shoots<span class="sub">Works once${p.char === 'drunk' ? ' · they are the Drunk' : ''}</span></button>`).join('')}
+        ${artists.map((p) => `<button class="btn block col" data-act="artist-used" data-pid="${p.id}">${esc(p.name)} asked their Artist question<span class="sub">Answer yes or no in private${E.impaired(g, p) ? ' · not working, so your answer may be false' : ', truthfully'}</span></button>`).join('')}</div>` : ''}
+      <div class="card"><h3>End the day</h3>
+        ${day.block ? `<button class="btn primary block" data-act="exec-block">Execute ${esc(P(day.block.pid).name)}</button>` : ''}
+        <button class="btn block ${day.block ? '' : 'primary'}" data-act="no-exec">${day.block ? 'Skip the execution' : 'No execution today'}</button>
+        <p class="small muted">To execute someone else, or mark another death, tap their token on the Town tab.</p></div>`;
+  }
+
+  // ---------- result ----------
+  function vOver() {
+    const g = G();
+    return `<div class="banner ${g.winner}"><p class="eyebrow">Game over</p><h2>${g.winner === 'good' ? 'Good wins' : 'Evil wins'}</h2><p>${esc(g.winReason)}</p></div>
+      <div class="card"><h3>Who was who</h3><div class="list">${g.players.map((p, i) => `<div class="li"><span class="seat">${i + 1}</span>${disc(p.char, 'sm')}<span class="grow stack" style="gap:1px">${playerLine(p)}</span><span class="small ${p.alive ? 'c-ok' : 'muted'}">${p.alive ? 'alive' : 'dead'}</span></div>`).join('')}</div></div>
+      <button class="btn primary block" data-act="again">New game with these players</button>
+      <p class="small muted center">Ended it by mistake? Use undo at the top.</p>`;
+  }
+
+  // ---------- script ----------
+  function nightList(first) {
+    const st = S.setup, g = G();
+    const ids = g ? g.scriptIds : E.scriptIds(st);
+    const custom = g ? g.custom : st.custom;
+    const base = first ? D.FIRST_NIGHT : D.OTHER_NIGHTS, out = [];
+    base.forEach((id) => {
+      if (id === 'custom-early' || id === 'custom-late') {
+        custom.forEach((c) => { if ((c.when || 'late') === id.slice(7) && (first ? c.first : c.other) && ids.indexOf(c.id) >= 0) out.push(c.name); });
+      } else if (id === 'dusk') out.push('Dusk: everyone closes their eyes');
+      else if (id === 'dawn') out.push('Dawn: announce who died');
+      else if (id === 'minioninfo') out.push('Minions learn the Demon (7 or more players)');
+      else if (id === 'demoninfo') out.push('Demon learns the Minions and three bluffs (7 or more players)');
+      else if (id === 'told-pre') { if (ids.indexOf('scarletwoman') >= 0) out.push('Scarlet Woman, if she became the Demon today'); }
+      else if (id === 'told-post') out.push('Anyone who just became the Demon');
+      else if (ids.indexOf(id) >= 0) out.push(cname(id) + ({ ravenkeeper: ', if killed tonight', undertaker: ', if someone was executed today', seamstress: ', until the ability is used' }[id] || ''));
+    });
+    return `<ol class="plain">${out.map((t) => `<li>${lk(t)}</li>`).join('')}</ol>`;
+  }
+  function vScript() {
+    const g = G(), st = S.setup, editing = !g;
+    const ids = g ? g.scriptIds : E.scriptIds(st);
+    const seg = `<div class="seg" role="group" aria-label="Script section">${[['chars', 'Characters'], ['night', 'Night order'], ['guide', 'How to run']].map((x) => `<button class="${U.scriptTab === x[0] ? 'on' : ''}" data-act="script-tab" data-t="${x[0]}">${x[1]}</button>`).join('')}</div>`;
+    if (U.scriptTab === 'night') {
+      return seg + `<div class="card"><h3>First night</h3>${nightList(true)}</div><div class="card"><h3>Every other night</h3>${nightList(false)}</div>
+        <p class="small muted">During a game, the night tab walks you through only the steps that apply.</p>`;
+    }
+    if (U.scriptTab === 'guide') return seg + guideHtml();
+    const all = D.CHARACTERS.concat(g ? g.custom : st.custom);
+    const teams = ALL_TEAMS.map((t) => {
+      const list = all.filter((c) => c.team === t && (editing || ids.indexOf(c.id) >= 0));
+      if (!list.length) return '';
+      const on = list.filter((c) => ids.indexOf(c.id) >= 0).length;
+      return `<div class="card"><div class="team-h c-${t}">${D.TEAMS[t].plural}<small>${editing ? on + ' on the script' : ''}</small></div>
+        <div>${list.map((c) => `<div class="char-row">${disc(c.id, 'sm')}<div class="grow"><span class="t1">${esc(c.name)}</span>${c.house ? ' <span class="tag">house character</span>' : ''}${c.id.indexOf('x_') === 0 ? ' <span class="tag">your own</span>' : ''}<p>${esc(c.ability)}</p>
+          ${editing && c.id.indexOf('x_') === 0 ? `<button class="btn sm" style="margin-top:6px" data-act="custom-edit" data-id="${esc(c.id)}">Edit</button>` : ''}</div>
+          ${editing ? `<button class="switch ${ids.indexOf(c.id) >= 0 ? 'on' : ''}" data-act="toggle-char" data-id="${esc(c.id)}" role="switch" aria-checked="${ids.indexOf(c.id) >= 0}" aria-label="${esc(c.name)} on the script"></button>` : ''}</div>`).join('')}</div></div>`;
+    }).join('');
+    const intro = editing ? `<div class="card"><h3>Is this script balanced?</h3>
+      <p class="small">Yes, as it stands it fills every game from 5 to 15 players. Two things to know: with 13 or more players all three Minions are always in play, and in 9, 12 and 15 player games a Fang Gu puts all three Outsiders in play, so sharp players can work those out.</p>
+      <p class="small muted">If that bothers you, switch on the two house characters below (a fourth Outsider and a fourth Minion, written for this app and not playtested), or add characters of your own.</p>
+      <button class="btn sm" data-act="custom-new">Add your own character</button></div>`
+      : '<p class="small muted">This page shows nothing secret, so you can hand it to a player. The script is locked while a game is running.</p>';
+    return seg + intro + teams + '<p class="small muted">* Not on the first night.</p>';
+  }
+  function guideHtml() {
+    const sec = (title, items) => `<details><summary>${title}</summary><div class="stack">${items.map((i) => `<p>${linkNames(i)}</p>`).join('')}</div></details>`;
+    return `<div class="card">
+      ${sec('Before you start', ['Sit everyone in a circle and enter the names clockwise. Deal the characters, check the deal, then either pass the phone around or tell each player in private.', 'Explain the aim: the good team wins by executing the Demon. The evil team wins when only two players are left alive.', 'You are neutral. Your job is a close, exciting game, so use your judgement whenever the app offers a choice.'])}
+      ${sec('Running a night', ['Everyone closes their eyes. Follow the night tab from top to bottom. Tap a player to wake them, and communicate silently: they point, you nod, shake your head, hold up fingers or show a card on the phone.', 'The app shows the true answer for every piece of information. When a player is drunk or poisoned it warns you, and you decide what false thing to show.', 'At dawn, announce who died and nothing more.'])}
+      ${sec('Running a day', ['Players talk freely, in public or in whispers. Dead players keep talking but lose their ability.', 'Call everyone back and open nominations. Each living player may nominate once per day; each player may be nominated once per day.', 'For each nomination, count raised hands clockwise. Dead players have one vote for the rest of the game.', 'A vote needs at least half of the living players. The highest such vote of the day is executed; a tie for highest means nobody is. One execution per day at most, then night falls.'])}
+      ${sec('Drunk and poisoned players', ['Their ability does not work, but they must not find out. Wake them as usual. Information you give them can be false; choices they make have no effect.', 'The Drunk is told they are a Townsfolk. Only you know better. The app wakes them for that character\'s steps.', 'The No Dashii poisons the nearest Townsfolk on each side, skipping Outsiders and Minions. The app tracks this for you.'])}
+      ${sec('Characters to watch on this script', ['Fang Gu: the first Outsider it attacks becomes the Demon instead of dying. Wake that player and show them their new role. The Scarlet Woman does not take over when this happens.', 'Imp: if it picks itself, a living Minion becomes the Imp. Show that player their new role the same night.', 'Scarlet Woman: takes over when the Demon dies with 5 or more players alive, counting the Demon.', 'Nun: the first time she is nominated, a Townsfolk nominator is executed on the spot and the day ends. Any other nominator just uses the power up.', 'Witch: a cursed player who nominates dies at once. The nomination still goes to a vote.', 'Mayor: if the Demon attacks the Mayor you may kill someone else instead. With three alive and no execution, good wins.', 'Recluse: you may let them read as evil, as a Minion or as the Demon whenever an ability checks.'])}
+      ${sec('Fixing mistakes', ['The arrow at the top undoes your last step, including kills and votes.', 'Tap any token on the Town tab to mark a death by hand, bring someone back, add or clear reminders, or change a character.', 'If you gave wrong information by accident, let it stand or quietly correct it at night. Never reveal hidden information to fix an error.'])}
+    </div>
+    <p class="small muted">An unofficial helper for running the social deduction game Blood on the Clocktower in person. It is not made or endorsed by the game's publisher, The Pandemonium Institute. You still need the game itself to play.</p>`;
+  }
+
+  // ---------- log ----------
+  function vLog() {
+    const g = G();
+    let out = '', last = '';
+    g.log.forEach((l) => {
+      if (l.when !== last) { out += `<div class="log-when">${esc(l.when)}</div>`; last = l.when; }
+      out += `<div class="log-li">${lk(l.text)}</div>`;
+    });
+    return `<div><p class="eyebrow">For your eyes only</p><h2>What has happened</h2></div><div class="stack" style="gap:4px">${out || '<p class="muted">Nothing yet.</p>'}</div>`;
+  }
+
+  // ---------- sheets ----------
+  function sheetWrap(title, body) {
+    return `<div class="sheet" role="dialog" aria-modal="true" aria-label="${esc(title)}"><div class="sheet-head"><h3>${esc(title)}</h3><button class="icon-btn" data-act="sheet-close" aria-label="Close">✕</button></div><div class="sheet-body">${body}</div></div>`;
+  }
+  function charChoices(act, extra, filter) {
+    const g = ctx(), ids = G() ? G().scriptIds : E.scriptIds(S.setup), by = E.scriptByTeam(g, ids);
+    const playing = G() ? G().players.map((p) => p.char) : [];
+    return ALL_TEAMS.map((t) => {
+      const list = by[t].filter((id) => !filter || filter(id, t));
+      if (!list.length) return '';
+      return `<div class="stack"><div class="team-h c-${t}">${D.TEAMS[t].plural}</div><div class="picks wide">${list.map((id) => `<div class="pkw"><button class="pk" data-act="${act}" data-char="${esc(id)}" ${extra || ''}><span class="n">${esc(C(id).icon)} ${esc(cname(id))}</span>${playing.indexOf(id) >= 0 ? '<span class="x">in play</span>' : ''}</button><button class="mini q" data-act="char-info" data-char="${esc(id)}" aria-label="What the ${esc(cname(id))} does">?</button></div>`).join('')}</div></div>`;
+    }).join('');
+  }
+  function sheetPlayer(sh) {
+    const g = G(), p = P(sh.pid), c = C(p.char), day = g.day;
+    const why = E.impairReasons(g, p).filter((r) => r !== 'is the Drunk');
+    const nd = E.noDashiiTargets(g).indexOf(p.id) >= 0;
+    const rem = p.reminders.map((r) => `<button class="btn sm" data-act="rem-del" data-pid="${p.id}" data-id="${r.id}" aria-label="Remove reminder ${esc(r.text)}">${esc(r.text)} ✕</button>`).join('');
+    const inGame = g.phase === 'night' || g.phase === 'day';
+    return sheetWrap(p.name, `
+      <div class="actor">${disc(p.char, 'md')}<div class="grow"><div class="who">${esc(c.name)}</div><div class="small muted">Seat ${seatNo(p.id)} · ${teamName(c.team)} · ${p.align}</div>
+        <div class="tags"><span class="tag ${p.alive ? 'ok' : ''}">${p.alive ? 'alive' : 'dead'}</span>${why.map((r) => `<span class="tag bad">${esc(r.replace(/^is /, ''))}</span>`).join('')}${p.needsTold ? '<span class="tag warn">not told yet</span>' : ''}</div></div></div>
+      <p class="small">${esc(c.ability)}</p>
+      ${p.char === 'drunk' ? `<p class="note warn">Thinks they are the ${cl(p.believes)}: ${esc(C(p.believes).ability)}</p>` : ''}
+      ${nd ? '<p class="note bad">Poisoned by the No Dashii while it lives next to them.</p>' : ''}
+      <div class="stack"><span class="eyebrow">Reminders</span><div class="row wrap">${rem || '<span class="small muted">None</span>'}<button class="btn sm" data-act="rem-open" data-pid="${p.id}">+ Add</button></div></div>
+      ${inGame ? `<div class="stack"><span class="eyebrow">Life and death</span><div class="btns">
+        ${p.alive ? `<button class="btn danger" data-act="kill" data-pid="${p.id}">Dies</button>${day && !day.ended ? `<button class="btn danger" data-act="execute" data-pid="${p.id}">Is executed</button>` : ''}`
+        : `<button class="btn" data-act="revive" data-pid="${p.id}">Bring back to life</button><button class="btn" data-act="ghost" data-pid="${p.id}">Ghost vote: ${p.ghostVote ? 'unused' : 'spent'}</button>`}</div></div>` : ''}
+      <div class="stack"><span class="eyebrow">Character</span><div class="btns">
+        <button class="btn sm" data-act="card-youare" data-pid="${p.id}">Show them their card</button>
+        <button class="btn sm" data-act="sheet-char" data-pid="${p.id}">Change character</button>
+        <button class="btn sm" data-act="flip-align" data-pid="${p.id}">Make ${p.align === 'good' ? 'evil' : 'good'}</button>
+        ${p.char === 'drunk' ? `<button class="btn sm" data-act="sheet-believes" data-pid="${p.id}">Change false character</button>` : ''}
+        ${p.needsTold ? `<button class="btn sm" data-act="told" data-pid="${p.id}">They know their new role</button>` : ''}</div></div>
+      <label class="field" for="p-name">Name<input type="text" id="p-name" data-in="pname" data-pid="${p.id}" value="${esc(p.name)}" maxlength="20" autocomplete="off"></label>
+      <label class="field" for="p-notes">Your notes<textarea id="p-notes" data-in="pnotes" data-pid="${p.id}" placeholder="Claims, hunches, anything to remember">${esc(p.notes)}</textarea></label>`);
+  }
+  function sheetNom() {
+    const g = G(), nm = U.nom, need = E.votesNeeded(g);
+    const grid = (act, ok) => `<div class="picks">${g.players.map((p, i) => `<button class="pk ${p.alive ? '' : 'dead'}" data-act="${act}" data-pid="${p.id}" ${ok(p) ? '' : 'disabled'}><span class="s">${i + 1}</span><span class="n">${esc(p.name)}</span>${p.alive ? '' : '<span class="x">dead</span>'}</button>`).join('')}</div>`;
+    if (nm.step === 'by') {
+      return sheetWrap('Who is nominating?', `<p class="small muted">Only living players who have not nominated today.</p>${grid('nom-by', (p) => E.canNominate(g, p.id))}`);
+    }
+    if (nm.step === 'on') {
+      return sheetWrap(P(nm.by).name + ' nominates…', `<p class="small muted">Anyone who has not been nominated today, dead or alive.</p>${grid('nom-on', (p) => E.canBeNominated(g, p.id))}
+        <button class="btn ghost sm" data-act="nom-restart">Pick a different nominator</button>`);
+    }
+    if (nm.step === 'trig') {
+      const t = nm.triggers[nm.trigIdx], who = P(t.pid);
+      if (t.type === 'witch') {
+        return sheetWrap('The Witch\'s curse', `<p><b>${esc(who.name)}</b> was cursed by the ${cl('witch')} last night and has just nominated. They die on the spot.</p>${say(esc(who.name) + ' dies.')}
+          <p class="small muted">The nomination still goes to a vote afterwards.</p>
+          <div class="btns"><button class="btn danger" data-act="trig-yes">${esc(who.name)} dies</button><button class="btn" data-act="trig-no">Ignore the curse</button></div>`);
+      }
+      if (t.type === 'nun') {
+        return sheetWrap('The Nun\'s power', `<p>This is the first time the ${cl('nun')} has been nominated, and <b>${esc(who.name)}</b> is a Townsfolk. ${esc(who.name)} is executed at once, and the day ends with no vote.</p>
+          ${say(esc(who.name) + ' is executed. The day is over.')}
+          <div class="btns"><button class="btn danger" data-act="trig-yes">Execute ${esc(who.name)}</button><button class="btn" data-act="trig-no">Ignore and vote as normal</button></div>`);
+      }
+      return sheetWrap('The Nun was nominated', `<p>${lk(t.why)}</p><p class="small muted">Give nothing away. Carry on to the vote.</p><button class="btn primary block" data-act="trig-no">Carry on</button>`);
+    }
+    if (nm.step === 'vote') {
+      const n = g.players.length, start = E.seatOf(g, nm.on), order = [];
+      for (let k = 1; k <= n; k++) order.push(g.players[(start + k) % n]);
+      const count = nm.voters.length;
+      return sheetWrap('Vote on ' + P(nm.on).name, `${say('Hands up if you vote to execute ' + esc(P(nm.on).name) + '. I will count clockwise, starting with ' + esc(order[0].name) + '.')}
+        <div class="row"><span class="timer num ${count >= need ? 'c-brass' : ''}">${count}</span><span class="grow small muted">of ${need} needed${g.day.high ? '. Must beat ' + g.day.high + ' to take the block; equal is a tie.' : '.'}</span></div>
+        <div class="picks">${order.map((p) => {
+          const can = p.alive || p.ghostVote, on = nm.voters.indexOf(p.id) >= 0;
+          return `<button class="pk ${on ? 'on' : ''} ${p.alive ? '' : 'dead'}" data-act="vote-toggle" data-pid="${p.id}" ${can ? '' : 'disabled'} aria-pressed="${on}"><span class="s">${seatNo(p.id)}</span><span class="n">${esc(p.name)}</span>${p.alive ? '' : `<span class="x">${p.ghostVote ? 'ghost vote' : 'no vote'}</span>`}</button>`;
+        }).join('')}</div>
+        <p class="small muted">A dead player who votes spends their only ghost vote.</p>
+        <div class="btns"><button class="btn primary" data-act="vote-lock">Lock in ${plural(count, 'vote')}</button><button class="btn" data-act="nom-cancel">Withdraw nomination</button></div>`);
+    }
+    const res = g.day.noms.filter((x) => x.id === nm.nomId)[0];
+    const on = P(nm.on).name;
+    const text = res.result === 'block' ? `${on} is about to die. They will be executed at the end of the day unless a later vote gets more than ${res.count}.`
+      : res.result === 'tie' ? `That ties the highest vote today, so now nobody is about to die. A later vote needs more than ${res.count}.`
+      : `Not enough. ${on} is safe from this nomination.`;
+    return sheetWrap(plural(res.count, 'vote') + ' on ' + on, `${say(esc(plural(res.count, 'vote') + '. ' + text))}<button class="btn primary block" data-act="sheet-close">Done</button>`);
+  }
+  function sheetSlayer(sh) {
+    const g = G(), s = P(sh.pid);
+    let body = `<p class="small muted">${esc(s.name)} publicly picks a player. This works once per game.</p><div class="picks">${g.players.map((p, i) => `<button class="pk ${sh.target === p.id ? 'on' : ''} ${p.alive ? '' : 'dead'}" data-act="slayer-target" data-pid="${p.id}"><span class="s">${i + 1}</span><span class="n">${esc(p.name)}</span></button>`).join('')}</div>`;
+    if (sh.target) {
+      const plan = E.planSlayer(g, s.id, sh.target), t = P(sh.target);
+      body += `<p class="note ${plan.hit ? 'bad' : ''}">${lk(plan.note)}</p><div class="btns">
+        <button class="btn ${plan.hit ? 'primary' : ''}" data-act="slayer-fire" data-dies="1">${esc(t.name)} dies</button>
+        <button class="btn ${plan.hit ? '' : 'primary'}" data-act="slayer-fire" data-dies="0">Nothing happens</button></div>`;
+    }
+    return sheetWrap('Slayer shot', body);
+  }
+  function sheetMenu() {
+    const g = G();
+    const playing = g && (g.phase === 'night' || g.phase === 'day');
+    return sheetWrap('Menu', `<div class="stack">
+      <button class="btn block" data-act="undo" ${undoStack.length ? '' : 'disabled'}>Undo the last step</button>
+      <button class="btn block" data-act="msg-open">Show a player a written message</button>
+      ${playing ? '<button class="btn block" data-act="end-open">End the game and name the winner</button>' : ''}
+      ${g ? '<button class="btn block danger" data-act="abandon-ask">Abandon this game and start over</button>' : ''}
+      <button class="btn block" data-act="backup-open">Back up or move this game</button>
+      <claude-share></claude-share></div>
+      <p class="small muted">Your game is saved on this device as you go. Unofficial helper for running Blood on the Clocktower in person; not affiliated with The Pandemonium Institute.</p>`);
+  }
+  function sheetCustom(sh) {
+    const c = sh.char;
+    const opt = (v, label, cur) => `<option value="${v}" ${String(cur) === String(v) ? 'selected' : ''}>${label}</option>`;
+    const wake = c.first && c.other ? 'both' : c.first ? 'first' : c.other ? 'other' : 'none';
+    return sheetWrap(sh.isNew ? 'Add a character' : 'Edit character', `
+      <label class="field" for="cc-name">Name<input type="text" id="cc-name" value="${esc(c.name)}" maxlength="24" autocomplete="off"></label>
+      <div class="row"><label class="field" for="cc-icon" style="width:96px">Symbol<input type="text" id="cc-icon" value="${esc(c.icon)}" maxlength="4" autocomplete="off"></label>
+      <label class="field grow" for="cc-team">Type<select id="cc-team">${ALL_TEAMS.map((t) => opt(t, teamName(t), c.team)).join('')}</select></label></div>
+      <label class="field" for="cc-ability">Ability, as you would read it to a player<textarea id="cc-ability" maxlength="300">${esc(c.ability)}</textarea></label>
+      <label class="field" for="cc-wake">Wakes at night<select id="cc-wake">${opt('none', 'Never', wake)}${opt('first', 'First night only', wake)}${opt('other', 'Every night except the first', wake)}${opt('both', 'Every night', wake)}</select></label>
+      <label class="field" for="cc-when">Position in the night<select id="cc-when">${opt('early', 'Before the Demon acts', c.when)}${opt('late', 'After the Demon acts', c.when)}</select></label>
+      <label class="field" for="cc-mod">Effect on setup<select id="cc-mod">${opt(0, 'None', c.outsiderMod)}${opt(1, 'One extra Outsider, one fewer Townsfolk', c.outsiderMod)}${opt(2, 'Two extra Outsiders, two fewer Townsfolk', c.outsiderMod)}${opt(-1, 'One fewer Outsider, one extra Townsfolk', c.outsiderMod)}</select></label>
+      <p class="small muted">The app will wake this character at the right time and show its ability. You resolve what it does, using reminders on the Town tab.</p>
+      <div class="btns"><button class="btn primary" data-act="custom-save">Save character</button>${sh.isNew ? '' : '<button class="btn danger" data-act="custom-del">Delete</button>'}</div>`);
+  }
+  function renderSheet() {
+    const layer = $('#sheet-layer'), sh = U.sheet;
+    if (!sh) { layer.innerHTML = ''; lastSheet = ''; return; }
+    const g = G();
+    let html = '';
+    if (sh.type === 'player') html = sheetPlayer(sh);
+    else if (sh.type === 'char') html = sheetWrap('Character for ' + P(sh.pid).name, charChoices('char-set', `data-pid="${sh.pid}"`));
+    else if (sh.type === 'believes') html = sheetWrap('The Drunk thinks they are…', `<p class="small muted">Choose a Townsfolk that is not in play.</p>` + charChoices('believes-set', `data-pid="${sh.pid}"`, (id, t) => t === 'townsfolk' && !g.players.some((p) => p.char === id)));
+    else if (sh.type === 'bluff') html = sheetWrap('Choose a bluff', charChoices('bluff-set', `data-i="${sh.i}"`, (id, t) => (t === 'townsfolk' || t === 'outsider') && !g.players.some((p) => p.char === id) && g.bluffs.indexOf(id) < 0));
+    else if (sh.type === 'herring') html = sheetWrap('Red herring', `<p class="small muted">One good player who reads as a Demon to the Fortune Teller.</p><div class="picks">${g.players.map((p, i) => `<button class="pk ${E.hasMark(p, 'redherring') ? 'on' : ''}" data-act="herring-set" data-pid="${p.id}" ${p.align === 'good' ? '' : 'disabled'}><span class="s">${i + 1}</span><span class="n">${esc(p.name)}</span></button>`).join('')}</div>`);
+    else if (sh.type === 'reminder') html = sheetWrap('Reminder for ' + P(sh.pid).name, `<div class="stack">
+        ${[['poisoned', 'Poisoned', 'Ability stops working'], ['drunk', 'Drunk', 'Ability stops working'], ['protected', 'Safe from the Demon', 'Clears at dawn'], ['cursed', 'Witch-cursed', 'Dies if they nominate'], ['redherring', 'Red herring', 'Reads as a Demon to the Fortune Teller']].map((r) => `<button class="btn block col" data-act="rem-add" data-pid="${sh.pid}" data-kind="${r[0]}" data-text="${r[1]}">${r[1]}<span class="sub">${r[2]}</span></button>`).join('')}</div>
+        <label class="field" for="rem-text">Or write your own<input type="text" id="rem-text" maxlength="30" placeholder="e.g. Claimed Empath" autocomplete="off"></label>
+        <button class="btn block" data-act="rem-add-custom" data-pid="${sh.pid}">Add this note</button>
+        <p class="small muted">Reminders you add by hand stay until you remove them.</p>`);
+    else if (sh.type === 'nom') html = sheetNom();
+    else if (sh.type === 'slayer') html = sheetSlayer(sh);
+    else if (sh.type === 'menu') html = sheetMenu();
+    else if (sh.type === 'custom') html = sheetCustom(sh);
+    else if (sh.type === 'confirm') html = sheetWrap(sh.title, `<p>${esc(sh.text)}</p><div class="btns"><button class="btn ${sh.danger ? 'danger' : 'primary'}" data-act="${sh.act}">${esc(sh.yes)}</button><button class="btn" data-act="sheet-close">Cancel</button></div>`);
+    else if (sh.type === 'end') html = sheetWrap('End the game', `<p>Who won?</p><div class="btns"><button class="btn" data-act="end-set" data-team="good">Good wins</button><button class="btn" data-act="end-set" data-team="evil">Evil wins</button></div>`);
+    else if (sh.type === 'msg') html = sheetWrap('Message for a player', `<label class="field" for="msg-text">What should the card say?<textarea id="msg-text" maxlength="140" placeholder="e.g. Did you nominate today?"></textarea></label><button class="btn primary block" data-act="msg-show">Show it full screen</button>`);
+    else if (sh.type === 'backup') html = sheetWrap('Back up or move this game', `<p class="small muted">Copy this code to keep a backup, or to carry the game to another device. It contains every secret, so keep it away from players.</p>
+        <textarea id="backup-out" readonly aria-label="Save code">${esc(JSON.stringify(S))}</textarea><button class="btn block" data-act="backup-copy">Copy the code</button>
+        <label class="field" for="backup-in">Restore from a code<textarea id="backup-in" placeholder="Paste a save code here"></textarea></label><button class="btn block" data-act="backup-load">Restore</button>`);
+    const key = sh.type + (sh.pid || '') + (U.nom ? U.nom.step : '');
+    const old = layer.querySelector('.sheet-body');
+    const keep = old && key === lastSheet ? old.scrollTop : 0;
+    layer.innerHTML = html;
+    const body = layer.querySelector('.sheet-body');
+    if (body) body.scrollTop = keep;
+    lastSheet = key;
+  }
+
+  // ---------- full-screen cards for players ----------
+  function renderCard() {
+    const layer = $('#card-layer'), c = U.card;
+    if (!c) { layer.innerHTML = ''; return; }
+    layer.innerHTML = `<div class="show">${c.title ? `<h2>${esc(c.title)}</h2>` : ''}
+      ${c.big !== undefined ? `<div class="big num">${esc(c.big)}</div>` : ''}
+      ${c.names ? `<div class="names">${c.names.map(esc).join('<br>')}</div>` : ''}
+      ${c.tokens ? `<div class="toks">${c.tokens.map((id) => `<button class="tokc" data-act="char-info" data-char="${esc(id)}" aria-label="What the ${esc(cname(id))} does">${disc(id, 'lg')}<b>${esc(cname(id))}</b>${c.text ? '' : '<span class="small muted">tap to read</span>'}</button>`).join('')}</div>` : ''}
+      ${c.text ? `<p class="abil">${esc(c.text)}</p>` : ''}</div>
+      <div class="show-foot"><button class="btn block" data-act="card-close">Storyteller: close</button></div>`;
+  }
+  function showCard(card) { U.card = card; renderCard(); }
+  function renderInfo() {
+    const layer = $('#info-layer'), id = U.info;
+    if (!id) { layer.innerHTML = ''; return; }
+    const c = C(id), align = D.TEAMS[c.team].align;
+    layer.innerHTML = `<div class="info" role="dialog" aria-modal="true" aria-label="${esc(c.name)}">${disc(id, 'lg')}<h2>${esc(c.name)}</h2>
+      <div class="row wrap" style="justify-content:center">${teamPill(c.team)}<span class="pill c-${align}">${align}</span></div>
+      <p class="abil">${esc(c.ability)}</p><p class="small muted">${wakeText(c)}</p>
+      <button class="btn block" data-act="info-close">Close</button></div>`;
+  }
+
+  // ---------- actions ----------
+  const A = {
+    tab(d) { S.ui.tab = d.t; saveLocal(); render(); $('#main').scrollTop = 0; },
+    undo() { undo(); },
+    menu() { U.sheet = { type: 'menu' }; renderSheet(); },
+    'sheet-close'() { U.sheet = null; U.nom = null; render(); },
+    'card-close'() { U.card = null; renderCard(); },
+    'char-info'(d) { U.info = d.char; renderInfo(); },
+    'info-close'() { U.info = null; renderInfo(); },
+
+    // setup
+    count(d) { const st = S.setup; st.count = Math.max(D.MIN_PLAYERS, Math.min(D.MAX_PLAYERS, st.count + Number(d.d))); save(); render(); },
+    move(d) {
+      const i = Number(d.i), j = i + Number(d.d), n = S.setup.names;
+      if (j < 0 || j >= S.setup.count) return;
+      const t = n[i]; n[i] = n[j]; n[j] = t; save(); render();
+    },
+    'shuffle-seats'() {
+      const st = S.setup, part = E.shuffle(st.names.slice(0, st.count), rng);
+      st.names = part.concat(st.names.slice(st.count)); save(); render(); toast('Seating shuffled.');
+    },
+    'edit-script'() { S.ui.tab = 'script'; U.scriptTab = 'chars'; render(); $('#main').scrollTop = 0; },
+    'script-tab'(d) { U.scriptTab = d.t; render(); $('#main').scrollTop = 0; },
+    'toggle-char'(d) { const on = E.scriptIds(S.setup).indexOf(d.id) >= 0; S.setup.script[d.id] = !on; save(); render(); },
+    'custom-new'() { U.sheet = { type: 'custom', isNew: true, char: { id: 'x_' + E.uid(''), name: '', team: 'townsfolk', icon: '⭐', ability: '', first: false, other: false, when: 'late', outsiderMod: 0 } }; renderSheet(); },
+    'custom-edit'(d) { const c = S.setup.custom.filter((x) => x.id === d.id)[0]; if (c) { U.sheet = { type: 'custom', isNew: false, char: JSON.parse(JSON.stringify(c)) }; renderSheet(); } },
+    'custom-save'() {
+      const c = U.sheet.char, val = (id) => document.getElementById(id).value;
+      const name = val('cc-name').trim();
+      if (!name) { toast('Give the character a name.'); return; }
+      const wake = val('cc-wake');
+      Object.assign(c, { name: name, icon: val('cc-icon').trim() || '⭐', team: val('cc-team'), ability: val('cc-ability').trim(),
+        first: wake === 'first' || wake === 'both', other: wake === 'other' || wake === 'both', when: val('cc-when'), outsiderMod: Number(val('cc-mod')) });
+      const list = S.setup.custom, i = list.findIndex((x) => x.id === c.id);
+      if (i >= 0) list[i] = c; else { list.push(c); S.setup.script[c.id] = true; }
+      U.sheet = null; save(); render(); toast(name + ' saved.');
+    },
+    'custom-del'() {
+      const id = U.sheet.char.id;
+      S.setup.custom = S.setup.custom.filter((x) => x.id !== id); delete S.setup.script[id];
+      U.sheet = null; save(); render();
+    },
+    deal() {
+      const g = E.newGame(S.setup, rng);
+      if (g.error) { toast(g.error); return; }
+      pushUndo(); S.game = g; S.ui.tab = 'deal'; save(); render(); $('#main').scrollTop = 0;
+    },
+
+    // the deal
+    reroll() { commit(() => { const r = E.rerollAll(G(), rng); if (r.error) toast(r.error); }); },
+    reseat() { commit(() => E.reshuffleSeats(G(), rng)); },
+    'to-setup'() { commit(() => { S.game = null; S.ui.tab = 'setup'; }); },
+    'sheet-char'(d) { U.sheet = { type: 'char', pid: d.pid }; renderSheet(); },
+    'char-set'(d) {
+      commit(() => {
+        const g = G(), p = P(d.pid), was = cname(p.char);
+        E.setChar(g, d.pid, d.char, rng);
+        if (g.phase !== 'review') E.log(g, 'Storyteller changes ' + p.name + ' from ' + was + ' to ' + cname(d.char) + '.');
+        U.sheet = g.phase === 'review' ? null : { type: 'player', pid: d.pid };
+      });
+    },
+    'sheet-believes'(d) { U.sheet = { type: 'believes', pid: d.pid }; renderSheet(); },
+    'believes-set'(d) { commit(() => { P(d.pid).believes = d.char; if (G().phase === 'review') E.tidySetup(G(), rng); U.sheet = null; }); },
+    'sheet-bluff'(d) { U.sheet = { type: 'bluff', i: Number(d.i) }; renderSheet(); },
+    'bluff-set'(d) { commit(() => { G().bluffs[Number(d.i)] = d.char; U.sheet = null; }); },
+    'sheet-herring'() { U.sheet = { type: 'herring' }; renderSheet(); },
+    'herring-set'(d) {
+      commit(() => {
+        G().players.forEach((p) => E.removeMarks(p, 'redherring'));
+        E.addMark(G(), P(d.pid), { kind: 'redherring', src: 'fortuneteller', text: 'Red herring' });
+        U.sheet = null;
+      });
+    },
+    'start-reveal'() { commit(() => { const g = G(); g.phase = 'reveal'; g.revealIdx = 0; U.reveal = false; }); },
+    'reveal-show'() { U.reveal = true; render(); },
+    'reveal-hide'() { U.reveal = false; mutate(() => { G().revealIdx++; }); },
+    'reveal-back'() { U.reveal = false; mutate(() => { G().revealIdx = Math.max(0, G().revealIdx - 1); }); },
+    'reveal-skip'() { U.reveal = false; mutate(() => { G().revealIdx = G().players.length; }); },
+    'reveal-restart'() { U.reveal = false; mutate(() => { G().revealIdx = 0; }); },
+    'begin-night1'() { U.reveal = false; commit(() => { E.beginFirstNight(G()); S.ui.tab = 'phase'; }); $('#main').scrollTop = 0; },
+
+    // town
+    'town-view'(d) { S.ui.townView = d.v; saveLocal(); render(); },
+    player(d) { if (S.ui.townView === 'pub') { toast('Switch to Storyteller view to open a player.'); return; } U.sheet = { type: 'player', pid: d.pid }; renderSheet(); },
+    'rem-open'(d) { U.sheet = { type: 'reminder', pid: d.pid }; renderSheet(); },
+    'rem-add'(d) { commit(() => { E.addMark(G(), P(d.pid), { kind: d.kind, src: 'st', text: d.text, exp: d.kind === 'protected' ? 'dawn' : null }); U.sheet = { type: 'player', pid: d.pid }; }); },
+    'rem-add-custom'(d) {
+      const text = document.getElementById('rem-text').value.trim();
+      if (!text) { toast('Type a note first.'); return; }
+      commit(() => { E.addMark(G(), P(d.pid), { kind: 'custom', src: 'st', text: text }); U.sheet = { type: 'player', pid: d.pid }; });
+    },
+    'rem-del'(d) { commit(() => { const p = P(d.pid); p.reminders = p.reminders.filter((r) => r.id !== d.id); }); },
+    kill(d) { commit(() => { const g = G(), p = P(d.pid); E.log(g, p.name + ' dies (marked by the Storyteller).'); E.killPlayer(g, d.pid, 'storyteller'); }); },
+    execute(d) { commit(() => { E.execute(G(), d.pid); U.sheet = null; S.ui.tab = 'phase'; }); },
+    revive(d) { commit(() => E.revive(G(), d.pid)); },
+    ghost(d) { commit(() => { const p = P(d.pid); p.ghostVote = !p.ghostVote; }); },
+    'flip-align'(d) { commit(() => { const p = P(d.pid); p.align = p.align === 'good' ? 'evil' : 'good'; E.log(G(), 'Storyteller makes ' + p.name + ' ' + p.align + '.'); }); },
+    told(d) { commit(() => { P(d.pid).needsTold = false; }); },
+
+    // night
+    'night-next'() { mutate(() => { const n = G().night; n.done[n.stepId] = true; n.stepId = E.nextStep(G()) || 'dawn'; }); $('#main').scrollTop = 0; },
+    'night-prev'() { mutate(() => { const prev = E.prevStep(G()); if (prev) G().night.stepId = prev; }); $('#main').scrollTop = 0; },
+    'night-goto'(d) { mutate(() => { G().night.stepId = d.id; }); $('#main').scrollTop = 0; },
+    'start-day'() { commit(() => { const g = G(); g.night.done.dawn = true; E.startDay(g); }); U.timer = { dur: 300, left: 300, end: null, rang: false }; render(); $('#main').scrollTop = 0; },
+    'start-night'() { commit(() => E.startNight(G())); $('#main').scrollTop = 0; },
+    pick(d) {
+      mutate(() => {
+        const st = pk(d.step), max = Number(d.max) || 1, i = st.sel.indexOf(d.pid);
+        if (i >= 0) st.sel.splice(i, 1);
+        else { if (st.sel.length >= max) st.sel.shift(); st.sel.push(d.pid); }
+        delete st.show; delete st.bounce; delete st.good; delete st.evil;
+        if (d.step === 'dreamer' && st.sel.length) { const pair = E.dreamerInfo(G(), st.sel[0], rng); st.good = pair.good; st.evil = pair.evil; }
+      });
+    },
+    'choice-confirm'(d) {
+      commit(() => {
+        const g = G(), st = pk(d.step), a = stepActor(d.step);
+        const r = E.applyChoice(g, d.step, a.id, st.sel[0]);
+        st.done = true; st.text = r.text; st.effective = r.effective; st.actor = a.id;
+      });
+    },
+    rechoose(d) { mutate(() => { const st = pk(d.step); st.done = false; }); },
+    'kill-opt'(d) {
+      const g = G(), st = pk(d.step), a = stepActor(d.step);
+      const plan = E.planDemonKill(g, a.id, st.sel[0]), opt = plan.options[Number(d.i)];
+      if (opt.key === 'bounce') { mutate(() => { st.bounce = true; pk(d.step + ':b').sel = []; }); return; }
+      commit(() => { st.text = E.applyDemonKill(g, plan, opt); st.done = true; st.actor = a.id; });
+    },
+    'bounce-cancel'(d) { mutate(() => { delete pk(d.step).bounce; }); },
+    'bounce-confirm'(d) {
+      const a = stepActor(d.step);
+      commit(() => {
+        const g = G(), st = pk(d.step), b = pk(d.step + ':b');
+        const plan = E.planDemonKill(g, a.id, st.sel[0]);
+        st.text = E.applyDemonKill(g, plan, { key: 'bounce' }, b.sel[0]); st.done = true; st.actor = a.id; delete st.bounce;
+      });
+    },
+    num(d) { mutate(() => { const st = pk(d.step), cur = st.val === undefined ? Number(d.truth) : st.val; st.val = Math.max(0, Math.min(Number(d.max), cur + Number(d.d))); }); },
+    'card-num'(d) { showCard({ title: d.title, big: d.val }); },
+    'card-yn'(d) { showCard({ title: d.title, big: d.val }); },
+    'card-char'(d) { showCard({ title: d.title, tokens: [d.char] }); },
+    'card-two'(d) { showCard({ title: d.title, tokens: [d.a, d.b] }); },
+    'card-demon'() { const g = G(); showCard({ title: 'This is the Demon', names: g.players.filter((p) => E.teamOf(g, p.char) === 'demon').map((p) => p.name) }); },
+    'card-minions'() { const g = G(), ms = g.players.filter((p) => E.teamOf(g, p.char) === 'minion').map((p) => p.name); showCard({ title: ms.length === 1 ? 'This is your Minion' : 'These are your Minions', names: ms.length ? ms : ['No Minions'] }); },
+    'card-bluffs'() { showCard({ title: 'These characters are not in play', tokens: G().bluffs }); },
+    'card-youare'(d) { const p = P(d.pid), id = E.actsAs(p), al = p.char === 'drunk' ? 'good' : p.align; showCard({ title: 'You are the', tokens: [id], text: C(id).ability + ' You are ' + al + '.' }); },
+    seam(d) {
+      commit(() => { const g = G(), p = stepActor('seamstress'); if (p) { p.used.seamstress = true; E.log(g, p.name + ' uses the Seamstress ability and is shown "' + d.val.toLowerCase() + '".'); } const n = g.night; n.done.seamstress = true; });
+      showCard({ title: 'Are they the same alignment?', names: [d.val] });
+    },
+
+    // day
+    'timer-toggle'() { const t = U.timer; if (t.end) { t.left = timerLeft(); t.end = null; } else { if (t.left <= 0) t.left = t.dur; t.end = Date.now() + t.left * 1000; t.rang = false; } render(); },
+    'timer-set'(d) { const s = Number(d.s); U.timer = { dur: s, left: s, end: Date.now() + s * 1000, rang: false }; render(); },
+    'nom-open'() { U.nom = { step: 'by' }; U.sheet = { type: 'nom' }; renderSheet(); },
+    'nom-restart'() { U.nom = { step: 'by' }; renderSheet(); },
+    'nom-by'(d) { U.nom.by = d.pid; U.nom.step = 'on'; renderSheet(); },
+    'nom-on'(d) {
+      const nm = U.nom; nm.on = d.pid;
+      commit(() => {
+        const r = E.nominate(G(), nm.by, nm.on);
+        nm.nomId = r.nom.id; nm.triggers = r.triggers; nm.trigIdx = 0; nm.voters = [];
+        nm.step = r.triggers.length ? 'trig' : 'vote';
+      });
+    },
+    'nom-resume'(d) { const nom = G().day.noms.filter((x) => x.id === d.id)[0]; U.nom = { step: 'vote', by: nom.by, on: nom.on, nomId: nom.id, triggers: [], trigIdx: 0, voters: [] }; U.sheet = { type: 'nom' }; renderSheet(); },
+    'trig-yes'() {
+      const nm = U.nom, t = nm.triggers[nm.trigIdx];
+      if (t.type === 'witch') {
+        commit(() => { const g = G(), p = P(t.pid); E.log(g, p.name + ' was Witch-cursed and dies for nominating.'); E.killPlayer(g, t.pid, 'witch'); advanceTrigger(); });
+      } else {
+        commit(() => {
+          const g = G(), nom = g.day.noms.filter((x) => x.id === nm.nomId)[0];
+          nom.result = 'nun';
+          E.log(g, 'The Nun\'s power: ' + P(t.pid).name + ', a Townsfolk, nominated her and is executed.');
+          E.execute(g, t.pid);
+          U.sheet = null; U.nom = null;
+        });
+      }
+    },
+    'trig-no'() { advanceTrigger(); renderSheet(); },
+    'vote-toggle'(d) { const v = U.nom.voters, i = v.indexOf(d.pid); if (i >= 0) v.splice(i, 1); else v.push(d.pid); renderSheet(); },
+    'vote-lock'() { commit(() => { E.recordVote(G(), U.nom.nomId, U.nom.voters); U.nom.step = 'result'; }); },
+    'nom-cancel'() { commit(() => { E.cancelNomination(G(), U.nom.nomId); E.log(G(), 'The nomination is withdrawn.'); U.sheet = null; U.nom = null; }); },
+    'exec-block'() { commit(() => E.execute(G(), G().day.block.pid)); $('#main').scrollTop = 0; },
+    'no-exec'() { commit(() => E.noExecution(G())); $('#main').scrollTop = 0; },
+    'slayer-open'(d) { U.sheet = { type: 'slayer', pid: d.pid, target: null }; renderSheet(); },
+    'slayer-target'(d) { U.sheet.target = d.pid; renderSheet(); },
+    'slayer-fire'(d) { const sh = U.sheet; commit(() => { E.slayerShot(G(), sh.pid, sh.target, d.dies === '1'); U.sheet = null; }); },
+    'artist-used'(d) { commit(() => { const p = P(d.pid); p.used.artist = true; E.log(G(), p.name + ' asks their Artist question.'); }); },
+
+    // endings and menu
+    'win-yes'() { commit(() => { const g = G(), w = g.pendingWin; E.confirmWin(g, w.team, w.reason); S.ui.tab = 'phase'; U.sheet = null; }); $('#main').scrollTop = 0; },
+    'win-no'() { commit(() => { G().pendingWin = null; }); },
+    'end-open'() { U.sheet = { type: 'end' }; renderSheet(); },
+    'end-set'(d) { commit(() => { E.confirmWin(G(), d.team, 'Called by the Storyteller.'); S.ui.tab = 'phase'; U.sheet = null; }); },
+    again() { commit(() => { S.game = null; S.ui.tab = 'setup'; }); $('#main').scrollTop = 0; },
+    'abandon-ask'() { U.sheet = { type: 'confirm', title: 'Abandon this game?', text: 'The current game is cleared and you go back to setup. Player names are kept. You can undo this straight afterwards.', yes: 'Abandon the game', danger: true, act: 'abandon' }; renderSheet(); },
+    abandon() { commit(() => { S.game = null; S.ui.tab = 'setup'; U.sheet = null; }); },
+    'msg-open'() { U.sheet = { type: 'msg' }; renderSheet(); },
+    'msg-show'() { const t = document.getElementById('msg-text').value.trim(); if (!t) { toast('Type a message first.'); return; } U.sheet = null; renderSheet(); showCard({ names: [t] }); },
+    'backup-open'() { U.sheet = { type: 'backup' }; renderSheet(); },
+    'backup-copy'() {
+      const el = document.getElementById('backup-out');
+      el.focus(); el.select();
+      try { navigator.clipboard.writeText(el.value).then(() => toast('Copied.'), () => toast('Select the code and copy it by hand.')); }
+      catch (e) { toast('Select the code and copy it by hand.'); }
+    },
+    'backup-load'() {
+      let s = null;
+      try { s = JSON.parse(document.getElementById('backup-in').value); } catch (e) { s = null; }
+      if (!s || s.v !== 1 || !s.setup) { toast('That is not a valid save code.'); return; }
+      pushUndo(); S = normalize(s); U.sheet = null; save(); render(); toast('Game restored.');
+    },
+    'remote-load'() { pushUndo(); S = normalize(U.remote); U.remote = null; cloud.hold = false; saveLocal(); render(); toast('Loaded.'); },
+    'remote-skip'() { U.remote = null; cloud.hold = false; scheduleCloud(); render(); }
+  };
+  function advanceTrigger() {
+    const nm = U.nom;
+    if (!nm) return;
+    nm.trigIdx++;
+    if (nm.trigIdx >= nm.triggers.length) nm.step = 'vote';
+  }
+
+  // ---------- events ----------
+  document.addEventListener('click', (ev) => {
+    const el = ev.target.closest('[data-act]');
+    if (!el || el.disabled) {
+      if (ev.target.id === 'info-layer') { U.info = null; renderInfo(); }
+      else if (ev.target.id === 'sheet-layer') { U.sheet = null; U.nom = null; render(); }
+      return;
+    }
+    const fn = A[el.dataset.act];
+    if (fn) fn(el.dataset, el);
+  });
+  document.addEventListener('input', (ev) => {
+    const el = ev.target, k = el.dataset && el.dataset.in;
+    if (!k) return;
+    if (k === 'name') { S.setup.names[Number(el.dataset.i)] = el.value; save(); }
+    else if (k === 'pname') {
+      const p = P(el.dataset.pid);
+      if (p && el.value.trim()) {
+        p.name = el.value.trim(); save();
+        const head = document.querySelector('#sheet-layer .sheet-head h3');
+        if (head) head.textContent = p.name;
+      }
+    }
+    else if (k === 'pnotes') { const p = P(el.dataset.pid); if (p) { p.notes = el.value; save(); } }
+  });
+  document.addEventListener('change', (ev) => {
+    const el = ev.target, k = el.dataset && el.dataset.change;
+    if (!k) return;
+    const parts = k.split(':');
+    if (parts[0] === 'set-show') mutate(() => { pk(parts[1]).show = el.value; });
+    else if (parts[0] === 'set-field') mutate(() => { pk(parts[1])[parts[2]] = el.value; });
+  });
+  document.addEventListener('keydown', (ev) => {
+    if ((ev.key === 'Enter' || ev.key === ' ') && ev.target.getAttribute && ev.target.getAttribute('role') === 'button') { ev.preventDefault(); ev.target.click(); return; }
+    if (ev.key === 'Escape' && U.info) { U.info = null; renderInfo(); return; }
+    if (ev.key === 'Escape') { if (U.card) { U.card = null; renderCard(); } else if (U.sheet) { U.sheet = null; U.nom = null; render(); } }
+    if (ev.key === 'Enter' && ev.target.dataset && ev.target.dataset.in === 'name') {
+      const next = document.getElementById('name-' + (Number(ev.target.dataset.i) + 1));
+      if (next) next.focus(); else ev.target.blur();
+    }
+  });
+  let resizeTimer = null;
+  window.addEventListener('resize', () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(() => { if (S && currentTab() === 'town') softRender(); }, 150); });
+  setInterval(tickTimer, 500);
+
+  // ---------- boot ----------
+  function start(hotData) {
+    if (started) return;
+    started = true;
+    const local = loadLocal();
+    hadLocal = !!local;
+    let chosen = local;
+    if (hotData && hotData.v === 1 && (!local || (hotData.savedAt || 0) > (local.savedAt || 0))) chosen = hotData;
+    S = normalize(chosen);
+    render();
+    initCloud();
+    try { if (window.claude && window.claude.hot && window.claude.hot.snapshot) window.claude.hot.snapshot(() => S); } catch (e) { /* optional */ }
+  }
+  try {
+    if (window.claude && window.claude.hot && window.claude.hot.ready) {
+      window.claude.hot.ready(start);
+      setTimeout(() => start(null), 1500);
+    } else {
+      start(window.claude && window.claude.hot ? window.claude.hot.data : null);
+    }
+  } catch (e) { start(null); }
+
+  /* On its own web address the app keeps a copy of itself for use without a signal. */
+  try {
+    if ('serviceWorker' in navigator && !window.claude && (location.protocol === 'https:' || location.hostname === 'localhost')) {
+      navigator.serviceWorker.register('sw.js').catch(() => {});
+    }
+  } catch (e) { /* offline copy is optional */ }
+
+  window.__grimoire = { get S() { return S; }, E: E, render: render, A: A, U: U };
+})();

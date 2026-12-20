@@ -1,0 +1,52 @@
+const { chromium } = require('playwright');
+const path = require('path');
+const out = '/tmp/claude-0/s/985934599581/scratchpad/shots';
+(async () => {
+  const browser = await chromium.launch();
+  const errors = [];
+  for (const [w, h, tag] of [[390, 760, 'a'], [320, 568, 's'], [430, 932, 'l']]) {
+    const ctx = await browser.newContext({ viewport: { width: w, height: h }, deviceScaleFactor: 1, hasTouch: true, isMobile: true });
+    const page = await ctx.newPage();
+    page.on('pageerror', (e) => errors.push('PAGEERROR ' + e.message + e.stack));
+    await page.goto('file://' + path.resolve(__dirname, '../index.html'));
+    await page.waitForFunction(() => window.__grimoire && window.__grimoire.S);
+    const shot = (name) => page.screenshot({ path: `${out}/z-${tag}-${name}.png` });
+    const click = (sel) => page.locator(sel).first().click();
+    await page.evaluate(() => {
+      const { S, E, render } = window.__grimoire;
+      S.setup.count = 15;
+      S.setup.names[2] = 'Maximilian'; S.setup.names[9] = 'Bartholomew';
+      const g = E.newGame(S.setup, E.mulberry32(42));
+      S.game = g; E.beginFirstNight(g);
+      E.applyChoice(g, 'poisoner', (g.players.find(p => p.char === 'poisoner') || g.players[0]).id, g.players[3].id);
+      E.startDay(g); E.killPlayer(g, g.players[5].id, 'storyteller'); E.killPlayer(g, g.players[11].id, 'storyteller'); g.players[11].ghostVote = false;
+      E.addMark(g, g.players[7], { kind: 'drunk', text: 'Drunk' }); E.addMark(g, g.players[7], { kind: 'custom', text: 'Claimed Empath' });
+      g.pendingWin = null;
+      S.ui.tab = 'town'; render();
+    });
+    await shot('town15');
+    await click('[data-act="town-view"][data-v="pub"]'); await shot('town15-pub');
+    await click('[data-act="town-view"][data-v="st"]');
+    await page.locator('.tok').nth(7).click(); await shot('sheet');
+    await click('[data-act="rem-open"]'); await shot('reminder');
+    await click('[data-act="sheet-close"]');
+    await click('[data-act="menu"]'); await shot('menu');
+    await click('[data-act="backup-open"]'); await shot('backup');
+    await click('[data-act="sheet-close"]');
+    await click('[data-act="tab"][data-t="script"]');
+    await click('[data-act="script-tab"][data-t="night"]'); await shot('nightorder');
+    await click('[data-act="script-tab"][data-t="guide"]'); await page.locator('summary').nth(4).click(); await shot('guide');
+    await click('[data-act="tab"][data-t="log"]'); await shot('log');
+    await click('[data-act="tab"][data-t="phase"]'); await click('[data-act="nom-open"]'); await shot('nom-by');
+    await click('[data-act="sheet-close"]');
+    await click('[data-act="menu"]'); await click('[data-act="abandon-ask"]'); await shot('abandon'); await click('[data-act="abandon"]');
+    await click('[data-act="edit-script"]'); await shot('script-edit');
+    await click('[data-act="custom-new"]'); await shot('custom');
+    await page.fill('#cc-name', 'Lookout'); await page.fill('#cc-ability', 'Each night, you learn if the player to your left woke tonight.');
+    await page.selectOption('#cc-wake', 'both'); await click('[data-act="custom-save"]');
+    await page.locator('#main').evaluate((m) => { m.scrollTop = m.scrollHeight; }); await shot('script-bottom');
+    await ctx.close();
+  }
+  console.log(errors.length ? errors.join('\n') : 'no errors');
+  await browser.close();
+})();

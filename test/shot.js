@@ -1,0 +1,34 @@
+// usage: node test/shot.js  -> runs a scripted tour and saves screenshots
+const { chromium, devices } = require('playwright');
+const path = require('path');
+const out = process.env.OUT || '/tmp/claude-0/s/985934599581/scratchpad/shots';
+require('fs').mkdirSync(out, { recursive: true });
+(async () => {
+  const browser = await chromium.launch();
+  const ctx = await browser.newContext({ viewport: { width: 390, height: 760 }, deviceScaleFactor: 1, hasTouch: true, isMobile: true });
+  const page = await ctx.newPage();
+  const errors = [];
+  page.on('pageerror', (e) => errors.push('PAGEERROR ' + e.message));
+  page.on('console', (m) => { if (m.type() === 'error') errors.push('CONSOLE ' + m.text()); });
+  await page.goto('file://' + path.resolve(__dirname, '../index.html'));
+  await page.waitForTimeout(600);
+  let n = 0;
+  const shot = async (name) => { n++; await page.screenshot({ path: `${out}/${String(n).padStart(2, '0')}-${name}.png` }); };
+  const act = async (a, extra = '') => { await page.locator(`[data-act="${a}"]${extra}`).first().click(); await page.waitForTimeout(60); };
+  await shot('setup');
+  await act('deal');
+  await shot('deal');
+  await act('start-reveal'); await shot('reveal1');
+  await act('reveal-show'); await shot('reveal2');
+  await act('reveal-hide'); await act('reveal-skip'); await shot('reveal-end');
+  await act('begin-night1'); await shot('night-dusk');
+  await act('tab', '[data-t="town"]'); await shot('town');
+  await act('town-view', '[data-v="pub"]'); await shot('town-public');
+  await act('town-view', '[data-v="st"]');
+  await page.locator('.tok').first().click(); await page.waitForTimeout(80); await shot('player-sheet');
+  await act('sheet-close');
+  await act('tab', '[data-t="script"]'); await shot('script');
+  await act('tab', '[data-t="phase"]');
+  console.log(errors.length ? errors.join('\n') : 'no errors');
+  await browser.close();
+})();
