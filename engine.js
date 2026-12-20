@@ -26,6 +26,15 @@
     return a;
   }
   function pick(arr, rng) { return arr[Math.floor(rng() * arr.length)]; }
+  /* Draw k items without replacement, each with a chance in proportion to its weight. */
+  function weightedSample(arr, k, weightOf, rng) {
+    var keyed = arr.map(function (x) {
+      var w = Math.max(1e-6, weightOf(x));
+      return { x: x, key: Math.pow(Math.max(rng(), 1e-12), 1 / w) };
+    });
+    keyed.sort(function (a, b) { return b.key - a.key; });
+    return keyed.slice(0, k).map(function (o) { return o.x; });
+  }
   var uidCounter = 0;
   function uid(prefix) { uidCounter++; return (prefix || 'id') + Date.now().toString(36) + uidCounter.toString(36) + Math.floor(Math.random() * 1296).toString(36); }
 
@@ -49,7 +58,50 @@
   function defaultSetup() {
     var script = {};
     D.CHARACTERS.forEach(function (c) { script[c.id] = !c.house; });
-    return { count: 8, names: D.DEFAULT_NAMES.slice(), script: script, custom: [] };
+    return { count: 8, names: D.DEFAULT_NAMES.slice(), script: script, custom: [], style: { length: 'standard', feel: 'any' },
+      small: { mode: 'classic', meet: true, late: true, tune: true } };
+  }
+
+  // ---------- game-style presets ----------
+  function cleanStyle(style) {
+    style = style || {};
+    return { length: D.STYLES.length[style.length] ? style.length : 'standard', feel: D.STYLES.feel[style.feel] ? style.feel : 'any' };
+  }
+  /* How much more (above 1) or less (below 1) likely a character is to be dealt under a style. */
+  function styleWeight(game, id, style, smallTune) {
+    var st = cleanStyle(style), c = ch(game, id);
+    if (!c) return 1;
+    var pace = D.STYLES.length[st.length].pace, murk = D.STYLES.feel[st.feel].murk;
+    return Math.pow(2, (c.pace || 0) * pace + (c.murk || 0) * murk + (smallTune ? (c.small || 0) : 0));
+  }
+
+  // ---------- house rules for games of 5 or 6 ----------
+  function cleanSmall(small) {
+    small = small || {};
+    return { mode: small.mode === 'big' ? 'big' : 'classic', meet: small.meet !== false, late: small.late !== false, tune: small.tune !== false };
+  }
+  /* The rules a game is played under. Games of 7 or more always use the standard ones. */
+  function rulesFor(setup) {
+    var sm = cleanSmall(setup.small), on = setup.count < 7 && sm.mode === 'big';
+    return { evilMeet: on && sm.meet, demonFrom: on && sm.late ? 3 : 2, smallTune: on && sm.tune };
+  }
+  function evilMeets(game) { return game.count >= 7 || !!(game.rules && game.rules.evilMeet); }
+  function demonFrom(game) { return (game.rules && game.rules.demonFrom) || 2; }
+  function houseRules(game) {
+    var r = game.rules || {}, out = [];
+    if (game.count >= 7) return out;
+    if (r.evilMeet) out.push('The evil team learn who each other are on night one, and the Demon is shown three characters that are not in play.');
+    if (r.demonFrom > 2) out.push('The Demon does not attack until night ' + r.demonFrom + '.');
+    return out;
+  }
+  /* A rough guide to how long a game runs: days until the town is down to two, and minutes at the table. */
+  function estimate(count, style, rules) {
+    var L = D.STYLES.length[cleanStyle(style).length];
+    var maxDays = (count - 2) / L.deaths + (rules && rules.demonFrom > 2 ? rules.demonFrom - 2 : 0);
+    var lowDays = Math.max(2, Math.floor(maxDays * 0.65)), highDays = Math.max(lowDays, Math.ceil(maxDays));
+    var cycle = L.talk / 60 + (2 + 0.5 * count) + (2 + 0.3 * count);
+    var round5 = function (m) { return Math.round(m / 5) * 5; };
+    return { lowDays: lowDays, highDays: highDays, lowMin: round5(lowDays * cycle + 5), highMin: round5(highDays * cycle + 5), talk: L.talk };
   }
   function scriptIds(setup) {
     var ids = [];
@@ -68,20 +120,22 @@
     if (by.minion.length < base[2]) {
       return { error: 'A ' + count + '-player game needs ' + base[2] + ' Minion' + (base[2] > 1 ? 's' : '') + ', but the script has ' + by.minion.length + '.' };
     }
+    var w = function (id) { return styleWeight(g, id, opts.style, opts.smallTune); };
     for (var attempt = 0; attempt < 400; attempt++) {
-      var demon = pick(by.demon, rng);
-      var minions = shuffle(by.minion, rng).slice(0, base[2]);
+      var demon = weightedSample(by.demon, 1, w, rng)[0];
+      var minions = weightedSample(by.minion, base[2], w, rng);
       var mod = 0;
       [demon].concat(minions).forEach(function (id) { mod += (ch(g, id).outsiderMod || 0); });
       var o = base[1] + mod, t = base[0] - mod;
       if (t < 0 || o < 0 || o > by.outsider.length) continue;
-      var outsiders = shuffle(by.outsider, rng).slice(0, o);
+      var outsiders = weightedSample(by.outsider, o, w, rng);
       var hasDrunk = outsiders.indexOf('drunk') >= 0;
       if (by.townsfolk.length < t + (hasDrunk ? 1 : 0)) continue;
-      var towns = shuffle(by.townsfolk, rng);
+      var towns = weightedSample(by.townsfolk, t, w, rng);
+      var spare = by.townsfolk.filter(function (id) { return towns.indexOf(id) < 0; });
       return {
-        chars: towns.slice(0, t).concat(outsiders, minions, [demon]),
-        believes: hasDrunk ? towns[t] : null
+        chars: towns.concat(outsiders, minions, [demon]),
+        believes: hasDrunk ? pick(spare, rng) : null
       };
     }
     return { error: 'This script cannot fill a ' + count + '-player game. It needs about ' + base[0] + ' Townsfolk and ' +
@@ -96,10 +150,11 @@
 
   function newGame(setup, rng) {
     var ids = scriptIds(setup);
-    var bag = rollBag({ count: setup.count, script: ids, custom: setup.custom, rng: rng });
+    var rules = rulesFor(setup);
+    var bag = rollBag({ count: setup.count, script: ids, custom: setup.custom, style: setup.style, smallTune: rules.smallTune, rng: rng });
     if (bag.error) return { error: bag.error };
     var game = {
-      id: uid('g'), createdAt: Date.now(), count: setup.count, scriptIds: ids,
+      id: uid('g'), createdAt: Date.now(), count: setup.count, scriptIds: ids, style: cleanStyle(setup.style), rules: rules,
       custom: JSON.parse(JSON.stringify(setup.custom || [])),
       players: [], bluffs: [], phase: 'review', nightNum: 0, dayNum: 0, night: null, day: null,
       lastExecuted: null, lastNightDeaths: [], flags: { fangJumped: false, nunSpent: false, sabUsed: false },
@@ -125,7 +180,7 @@
   }
 
   function rerollAll(game, rng) {
-    var bag = rollBag({ count: game.count, script: game.scriptIds, custom: game.custom, rng: rng });
+    var bag = rollBag({ count: game.count, script: game.scriptIds, custom: game.custom, style: game.style, smallTune: !!(game.rules && game.rules.smallTune), rng: rng });
     if (bag.error) return bag;
     dealBag(game, bag, rng);
     return {};
@@ -168,6 +223,33 @@
     var pool = shuffle(by.townsfolk.filter(notInPlay), rng).concat(shuffle(by.outsider.filter(notInPlay), rng))
       .filter(function (id) { return id !== 'drunk' && drunkBelief.indexOf(id) < 0; });
     pool.forEach(function (id) { if (game.bluffs.length < 3 && game.bluffs.indexOf(id) < 0) game.bluffs.push(id); });
+    rollSheetDecoys(game, rng);
+  }
+
+  // ---------- the public reference sheet ----------
+  function sheetMust(game) {
+    var must = inPlay(game).slice();
+    game.bluffs.forEach(function (id) { must.push(id); });
+    game.players.forEach(function (p) { if (p.char === 'drunk' && p.believes) must.push(p.believes); });
+    return must.filter(function (id, i) { return id && must.indexOf(id) === i; });
+  }
+  /* Pick characters that are not in play to sit beside the real ones, so the sheet gives nothing away. */
+  function rollSheetDecoys(game, rng) {
+    var by = scriptByTeam(game, game.scriptIds), must = sheetMust(game), out = [];
+    var floor = { townsfolk: 7, outsider: 2, minion: 2, demon: 2 }, extra = { townsfolk: 2, outsider: 1, minion: 1, demon: 1 };
+    Object.keys(by).forEach(function (team) {
+      var have = must.filter(function (id) { return teamOf(game, id) === team; }).length;
+      var target = Math.min(by[team].length, Math.max(have + extra[team], floor[team]));
+      var pool = shuffle(by[team].filter(function (id) { return must.indexOf(id) < 0; }), rng);
+      while (have < target && pool.length) { out.push(pool.pop()); have++; }
+    });
+    game.sheetDecoys = out;
+  }
+  /* Character ids for the sheet, in script order. 'full' is the whole script; 'compact' is those in play plus decoys. */
+  function sheetIds(game, mode) {
+    var want = mode === 'full' ? game.scriptIds.concat(sheetMust(game)) : sheetMust(game).concat(game.sheetDecoys || []);
+    var order = D.CHARACTERS.map(function (c) { return c.id; }).concat((game.custom || []).map(function (c) { return c.id; }));
+    return order.filter(function (id) { return want.indexOf(id) >= 0; });
   }
 
   function setChar(game, pid, charId, rng) {
@@ -202,7 +284,7 @@
       if (seen[p.char]) warn.push(chName(game, p.char) + ' is in play more than once.');
       seen[p.char] = true;
     });
-    if (game.count >= 7 && game.bluffs.length < 3) warn.push('Only ' + game.bluffs.length + ' Demon bluff' + (game.bluffs.length === 1 ? ' is' : 's are') + ' available: the script has too few good characters out of play.');
+    if (evilMeets(game) && game.bluffs.length < 3) warn.push('Only ' + game.bluffs.length + ' Demon bluff' + (game.bluffs.length === 1 ? ' is' : 's are') + ' available: the script has too few good characters out of play.');
     game.players.forEach(function (p) { if (p.char === 'drunk' && !p.believes) warn.push('The Drunk has no Townsfolk character to believe in.'); });
     return warn;
   }
@@ -341,9 +423,8 @@
     log(game, 'Day ' + game.dayNum + ' begins. ' + (names.length ? 'Died in the night: ' + names.join(', ') + '.' : 'No one died in the night.'));
   }
 
-  function nightOrder(game) {
-    var base = game.nightNum === 1 ? D.FIRST_NIGHT : D.OTHER_NIGHTS, out = [];
-    var first = game.nightNum === 1;
+  function nightOrderFor(game, n) {
+    var first = n === 1, base = first ? D.FIRST_NIGHT : D.OTHER_NIGHTS, out = [];
     base.forEach(function (id) {
       if (id === 'custom-early' || id === 'custom-late') {
         var slot = id === 'custom-early' ? 'early' : 'late';
@@ -354,22 +435,56 @@
     });
     return out;
   }
-  function stepApplies(game, id) {
+  function nightOrder(game) { return nightOrderFor(game, game.nightNum); }
+  var DEMON_STEPS = ['imp', 'fanggu', 'nodashii'];
+  function appliesOn(game, id, n) {
     var hasTeam = function (t) { return game.players.some(function (p) { return teamOf(game, p.char) === t; }); };
     switch (id) {
       case 'dusk': case 'dawn': return true;
-      case 'minioninfo': return game.count >= 7 && hasTeam('minion') && hasTeam('demon');
-      case 'demoninfo': return game.count >= 7 && hasTeam('demon');
+      case 'minioninfo': return evilMeets(game) && hasTeam('minion') && hasTeam('demon');
+      case 'demoninfo': return evilMeets(game) && hasTeam('demon');
       case 'told-pre': case 'told-post': return game.players.some(function (p) { return p.needsTold && p.alive; });
       case 'ravenkeeper':
         return holders(game, 'ravenkeeper').some(function (p) { return game.night && game.night.deaths.indexOf(p.id) >= 0; });
       case 'undertaker':
-        return !!livingHolder(game, 'undertaker') && !!game.lastExecuted && game.lastExecuted.dayNum === game.nightNum - 1;
+        return !!livingHolder(game, 'undertaker') && !!game.lastExecuted && game.lastExecuted.dayNum === n - 1;
       case 'seamstress':
         return holders(game, 'seamstress').some(function (p) { return p.alive && !p.used.seamstress; });
       default:
+        if (DEMON_STEPS.indexOf(id) >= 0 && n < demonFrom(game)) return false;
         return !!livingHolder(game, id);
     }
+  }
+  function stepApplies(game, id) { return appliesOn(game, id, game.nightNum); }
+  function stepActors(game, id) {
+    var ofTeam = function (t) { return game.players.filter(function (p) { return teamOf(game, p.char) === t; }); };
+    if (id === 'dusk' || id === 'dawn') return [];
+    if (id === 'minioninfo') return ofTeam('minion');
+    if (id === 'demoninfo') return ofTeam('demon');
+    if (id === 'told-pre' || id === 'told-post') return game.players.filter(function (p) { return p.needsTold && p.alive; });
+    return holders(game, id).filter(function (p) { return p.alive || (id === 'ravenkeeper' && game.night && game.night.deaths.indexOf(p.id) >= 0); });
+  }
+  /* What night n is expected to hold, judged from the game as it stands. Steps that hang on something
+     still to happen are marked 'maybe' with the condition. */
+  function previewNight(game, n) {
+    var current = game.phase === 'night' && game.nightNum === n, out = [];
+    nightOrderFor(game, n).forEach(function (id) {
+      var row = { id: id, state: 'yes', note: '', actors: stepActors(game, id).map(function (p) { return p.id; }) };
+      if (id === 'ravenkeeper') {
+        if (current && appliesOn(game, id, n)) row.state = 'yes';
+        else if (livingHolder(game, id)) { row.state = 'maybe'; row.note = 'Only if they are killed that night.'; }
+        else return;
+      } else if (id === 'undertaker') {
+        if (!livingHolder(game, id)) return;
+        if (game.lastExecuted && game.lastExecuted.dayNum === n - 1) row.state = 'yes';
+        else if (current || (game.phase === 'day' && game.day && game.day.ended && game.dayNum === n - 1)) return;
+        else { row.state = 'maybe'; row.note = 'Only if someone is executed the day before.'; }
+      } else if (id === 'told-pre' || id === 'told-post') {
+        if (!row.actors.length || (id === 'told-post' && (!current || game.night.stepId !== 'told-post'))) return;
+      } else if (!appliesOn(game, id, n)) return;
+      out.push(row);
+    });
+    return out;
   }
   function nightSteps(game) { return nightOrder(game).filter(function (id) { return stepApplies(game, id); }); }
   function nextStep(game) {
@@ -634,6 +749,10 @@
   var E = {
     DATA: D, mulberry32: mulberry32, shuffle: shuffle, pick: pick, uid: uid,
     ch: ch, chName: chName, teamOf: teamOf, alignOfChar: alignOfChar, scriptByTeam: scriptByTeam,
+    weightedSample: weightedSample, cleanStyle: cleanStyle, styleWeight: styleWeight, estimate: estimate,
+    cleanSmall: cleanSmall, rulesFor: rulesFor, evilMeets: evilMeets, demonFrom: demonFrom, houseRules: houseRules,
+    sheetMust: sheetMust, rollSheetDecoys: rollSheetDecoys, sheetIds: sheetIds,
+    nightOrderFor: nightOrderFor, appliesOn: appliesOn, stepActors: stepActors, previewNight: previewNight,
     defaultSetup: defaultSetup, scriptIds: scriptIds, rollBag: rollBag, newGame: newGame, rerollAll: rerollAll,
     reshuffleSeats: reshuffleSeats, tidySetup: tidySetup, setChar: setChar, expectedCounts: expectedCounts,
     actualCounts: actualCounts, validateSetup: validateSetup,

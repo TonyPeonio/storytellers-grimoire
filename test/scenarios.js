@@ -410,6 +410,127 @@ let passed = 0;
     assert.strictEqual(bad, 0, 'no nested buttons');
   });
 
+  await test('game style: choosing a length changes the guide, the deal and the day timer, and is remembered', async (page) => {
+    for (let i = 0; i < 2; i++) await page.click2('[data-act="count"][data-d="-1"]'); // 6 players
+    assert.match(await page.locator('#estimate').innerText(), /6 players: about 2 days, about 35 minutes[\s\S]*5 minutes of talk/);
+    assert.strictEqual(await page.locator('#main .card', { hasText: 'Game style' }).locator('.clink').count(), 0);
+    await page.click2('[data-act="style-set"][data-k="length"][data-v="long"]');
+    assert.match(await page.locator('#estimate').innerText(), /2 to 3 days, 40 to 55 minutes[\s\S]*8 minutes of talk/);
+    assert.match(await page.locator('#length-note').innerText(), /fewer players die each day/);
+    const card = await page.locator('#main .card', { hasText: 'Game style' }).innerText();
+    assert.match(card, /More likely:[^\n]*Nun[^\n]*\n[\s\S]*Less likely:[^\n]*Slayer/);
+    await page.locator('#main .card', { hasText: 'Game style' }).locator('.clink', { hasText: 'Nun' }).click();
+    assert.match(await text(page, '#info-layer'), /safe from the Demon tonight/);
+    await page.click2('[data-act="info-close"]');
+    await page.click2('[data-act="style-set"][data-k="feel"][data-v="simple"]');
+    assert.match(await page.locator('#feel-note').innerText(), /new players/);
+    await page.reload(); await page.waitForFunction(() => window.__grimoire && window.__grimoire.S);
+    assert.deepStrictEqual(await page.g(() => window.__grimoire.S.setup.style), { length: 'long', feel: 'simple' });
+    assert(await page.locator('[data-act="style-set"][data-v="long"]').evaluate((el) => el.classList.contains('on')));
+    await page.click2('[data-act="deal"]');
+    assert.match(await page.locator('#deal-style').innerText(), /long length, simple feel/);
+    const g = await state(page);
+    assert.deepStrictEqual(g.style, { length: 'long', feel: 'simple' }); assert.strictEqual(g.players.length, 6);
+    await page.click2('[data-act="begin-night1"]');
+    await page.click2('[data-act="night-goto"][data-id="dawn"]'); await page.click2('[data-act="start-day"]');
+    assert.strictEqual(await page.locator('#timer').innerText(), '8:00');
+  });
+
+  await test('small game: big-game feel is explained on setup and changes the night', async (page) => {
+    assert.strictEqual(await page.locator('#small-card').count(), 0); // 8 players: nothing to show
+    for (let i = 0; i < 2; i++) await page.click2('[data-act="count"][data-d="-1"]');
+    assert.match(await text(page, '#small-card'), /Small game: 6 players[\s\S]*not told who each other are[\s\S]*settled on day two/);
+    await page.click2('[data-act="small-set"][data-v="big"]');
+    const card = await text(page, '#small-card');
+    assert.match(card, /1\. The evil team meets[\s\S]*2\. The Demon holds off until night 3[\s\S]*three days ending in a final three[\s\S]*3\. Deal for a small town/);
+    assert.match(await text(page), /evil team learns who each other are/);
+    assert.match(await page.locator('#estimate').innerText(), /2 to 3 days/);
+    await page.click2('[data-act="count"][data-d="-1"]');
+    assert.match(await text(page, '#small-card'), /At 5 players the town can skip one execution/);
+    await page.click2('[data-act="count"][data-d="1"]');
+    await page.click2('[data-act="small-set"][data-k="tune"]');
+    assert.deepStrictEqual(await page.g(() => window.__grimoire.S.setup.small), { mode: 'big', meet: true, late: true, tune: false });
+    await page.reload(); await page.waitForFunction(() => window.__grimoire && window.__grimoire.S);
+    assert.strictEqual(await page.locator('#small-card .switch.on').count(), 2);
+    await page.click2('[data-act="deal"]');
+    assert.match(await text(page), /Demon bluffs[\s\S]*House rules for this game[\s\S]*does not attack until night 3/);
+    let g = await state(page);
+    assert.deepStrictEqual(g.rules, { evilMeet: true, demonFrom: 3, smallTune: false }); assert.strictEqual(g.bluffs.length, 3);
+    await page.click2('[data-act="begin-night1"]');
+    assert.match(await text(page), /House rules tonight/);
+    assert.match(await page.locator('.steps').innerText(), /Minion info[\s\S]*Demon info/);
+    await page.click2('[data-act="night-goto"][data-id="dawn"]'); await page.click2('[data-act="start-day"]');
+    await page.click2('[data-act="no-exec"]'); await page.click2('[data-act="start-night"]');
+    assert.match(await text(page), /House rule: the Demon does not attack tonight/);
+    assert.doesNotMatch(await page.locator('.steps').innerText(), /Imp|Fang Gu|No Dashii/);
+    await page.click2('[data-act="night-goto"][data-id="dawn"]'); await page.click2('[data-act="start-day"]');
+    g = await state(page); assert.strictEqual(g.players.filter((p) => p.alive).length, 6);
+    await page.click2('[data-act="no-exec"]'); await page.click2('[data-act="start-night"]');
+    assert.match(await page.locator('.steps').innerText(), /Imp|Fang Gu|No Dashii/);
+    // going back to 7+ players hides the card and uses the standard rules
+    await page.click2('[data-act="menu"]'); await page.click2('[data-act="abandon-ask"]'); await page.click2('[data-act="abandon"]');
+    await page.click2('[data-act="count"][data-d="1"]');
+    assert.strictEqual(await page.locator('#small-card').count(), 0);
+    await page.click2('[data-act="deal"]');
+    assert.deepStrictEqual((await state(page)).rules, { evilMeet: false, demonFrom: 2, smallTune: false });
+  });
+
+  await test('look ahead: read the whole night without moving, jump only on request', async (page) => {
+    await cast(page, ['fortuneteller', 'imp', 'empath', 'poisoner', 'mayor', 'undertaker', 'ravenkeeper']);
+    await page.click2('[data-act="undo"]');
+    await page.click2('[data-act="ahead-open"]'); // from the deal
+    assert.match(await text(page, '#sheet-layer'), /Night 1 at a glance[\s\S]*Dusk[\s\S]*Minion info · Dov[\s\S]*Demon info · Bram[\s\S]*Poisoner · Dov[\s\S]*Empath · Cleo[\s\S]*Fortune Teller · Ada[\s\S]*Dawn/);
+    await page.click2('[data-act="sheet-close"]');
+    await page.click2('[data-act="begin-night1"]'); await next(page); // on Minion info
+    await page.click2('#main [data-act="ahead-open"]');
+    let sh = await text(page, '#sheet-layer');
+    assert.match(sh, /Dusk[\s\S]*done[\s\S]*Minion info[\s\S]*you are here/i);
+    await page.locator('#sheet-layer .ahead .clink', { hasText: 'Empath' }).click();
+    assert.strictEqual(await page.locator('#info-layer .info').count(), 1);
+    await page.click2('[data-act="info-close"]');
+    await page.locator('#sheet-layer .seg button').nth(1).click(); // night 2 preview
+    sh = await text(page, '#sheet-layer');
+    assert.match(sh, /Night 2 at a glance[\s\S]*Poisoner[\s\S]*Imp · Bram[\s\S]*Ravenkeeper[\s\S]*Only if they are killed that night[\s\S]*Undertaker[\s\S]*Only if someone is executed the day before/);
+    assert.strictEqual((await state(page)).night.stepId, 'minioninfo'); // nothing moved
+    await page.locator('#sheet-layer .seg button').nth(0).click();
+    await page.locator('#sheet-layer .ahead', { hasText: 'Fortune Teller' }).locator('[data-act="ahead-go"]').click();
+    assert.strictEqual((await state(page)).night.stepId, 'fortuneteller');
+    assert.strictEqual(await page.locator('#sheet-layer .sheet').count(), 0);
+    await page.click2('[data-act="night-goto"][data-id="dawn"]'); await page.click2('[data-act="start-day"]');
+    await page.click2('#main [data-act="ahead-open"]');
+    assert.match(await text(page, '#sheet-layer'), /Night 2 at a glance[\s\S]*Worked out from who is alive right now/);
+  });
+
+  await test('TV sheet: a 1920x1080 picture with everything in play plus decoys, and nothing secret', async (page) => {
+    await page.click2('[data-act="edit-script"]'); await page.click2('[data-act="tv-open"]');
+    assert.match(await text(page, '#tv-layer'), /listing 21 characters[\s\S]*whole script/);
+    await page.waitForFunction(() => { const i = document.getElementById('tv-img'); return i && !i.hidden && i.naturalWidth === 1920 && i.naturalHeight === 1080; });
+    await page.click2('[data-act="tv-close"]');
+    await cast(page, ['fortuneteller', 'imp', 'drunk:empath', 'poisoner', 'mayor', 'saint']);
+    await page.click2('[data-act="menu"]'); await page.click2('[data-act="tv-open"]');
+    await page.waitForFunction(() => { const i = document.getElementById('tv-img'); return i && !i.hidden && i.naturalWidth === 1920; });
+    const tvText = await text(page, '#tv-layer');
+    assert.doesNotMatch(tvText, /Ada|Bram|Cleo/);
+    const before = await page.g(() => window.__grimoire.E.sheetIds(window.__grimoire.S.game, 'compact'));
+    ['fortuneteller', 'imp', 'drunk', 'empath', 'poisoner', 'mayor', 'saint'].forEach((id) => assert(before.includes(id), id));
+    (await state(page)).bluffs.forEach((id) => assert(before.includes(id)));
+    assert(before.length > 7 && before.length < 21);
+    let changed = false;
+    for (let i = 0; i < 6 && !changed; i++) { await page.click2('[data-act="tv-shuffle"]'); const now = await page.g(() => window.__grimoire.E.sheetIds(window.__grimoire.S.game, 'compact')); changed = now.join() !== before.join(); }
+    assert(changed, 'decoys can be re-picked');
+    await page.click2('[data-act="tv-mode"][data-m="full"]');
+    assert.match(await text(page, '#tv-layer'), /listing 21 characters/);
+    await page.waitForFunction(() => { const i = document.getElementById('tv-img'); return i && !i.hidden && i.naturalWidth === 1920; });
+    for (const mode of ['compact', 'full']) {
+      const res = await page.g((mode) => window.__grimoireSheet(mode), mode);
+      assert(res.info.textSize >= 17, mode + ' text size ' + res.info.textSize);
+      require('fs').writeFileSync(`${out}/tv-${mode}.png`, Buffer.from(res.url.split(',')[1], 'base64'));
+    }
+    await page.screenshot({ path: `${out}/tv-view.png` });
+    await page.click2('[data-act="tv-close"]');
+    assert.strictEqual(await page.locator('#tv-layer .tv').count(), 0);
+  });
+
   await browser.close();
   console.log(errors.length ? 'ERRORS:\n' + errors.join('\n\n') : passed + ' interface scenarios passed');
   process.exit(errors.length ? 1 : 0);

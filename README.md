@@ -3,10 +3,14 @@
 A phone-sized web app for the person running an in-person social deduction game night.
 
 - Enter 5 to 15 player names in seating order and deal secret characters at random.
+- Pick a game style (short, standard or long; simple or murky) to tilt which characters get dealt.
 - Hand the phone round so each player sees only their own character.
 - Follow a step-by-step night walk-through that shows the true answer for every piece of information and warns you when a player is drunk or poisoned.
 - Track the town on a round token view, and run nominations, votes and executions by day.
 - Tap any character name for a reminder of what it does.
+- For 5 or 6 players, switch on "big-game feel": three explained house rules that make a small table play more like a full one.
+- Look ahead at the whole night, or the next one, without leaving the step you are on.
+- Make a 1920x1080 picture of tonight's characters, with decoys mixed in, to put on a TV.
 
 ## Using it
 
@@ -22,6 +26,7 @@ On an iPhone, open that address in Safari and choose **Share → Add to Home Scr
 | --- | --- |
 | `data.js` | Characters, player-count table and night order |
 | `engine.js` | The rules: dealing, deaths, poison, votes, win checks |
+| `sheet.js` | Draws the TV reference picture |
 | `app.js` | The screens |
 | `style.css` | The look |
 | `sw.js` | Offline copy |

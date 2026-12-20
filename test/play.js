@@ -38,6 +38,9 @@ function rngFrom(seed) { let a = seed >>> 0; return () => { a |= 0; a = (a + 0x6
     let cur = await page.evaluate(() => window.__grimoire.S.setup.count);
     while (cur !== count) { await click(`[data-act="count"][data-d="${cur < count ? 1 : -1}"]`); cur += cur < count ? 1 : -1; }
     if (gi % 4 === 1) { await click('[data-act="edit-script"]'); await click('[data-act="toggle-char"][data-id="plaguecarrier"]'); await click('[data-act="toggle-char"][data-id="saboteur"]'); await click('[data-act="tab"][data-t="setup"]'); }
+    if (count < 7 && gi % 2 === 0) await click('[data-act="small-set"][data-v="big"]');
+    await click(`[data-act="style-set"][data-k="length"][data-v="${['short', 'standard', 'long'][gi % 3]}"]`);
+    await click(`[data-act="style-set"][data-k="feel"][data-v="${['any', 'simple', 'murky'][Math.floor(gi / 3) % 3]}"]`);
     await click('[data-act="deal"]');
     if (gi === 0) await shot('deal');
     if (gi % 3 === 0) { await click('[data-act="reroll"]'); await click('[data-act="reseat"]'); }

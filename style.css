@@ -201,7 +201,16 @@ label.field { display: flex; flex-direction: column; gap: 4px; font-size: .86rem
 .opt.rec::before { content: "By the rules"; font-size: .7rem; font-weight: 700; letter-spacing: .09em; text-transform: uppercase; color: var(--brass); }
 
 /* ---------- sheet & card ---------- */
-#sheet-layer:empty, #card-layer:empty, #info-layer:empty { display: none; }
+#sheet-layer:empty, #card-layer:empty, #info-layer:empty, #tv-layer:empty { display: none; }
+#tv-layer { position: fixed; inset: 0; z-index: 45; background: var(--ink); display: flex; flex-direction: column; }
+.tv { flex: 1; min-height: 0; display: flex; flex-direction: column; width: 100%; max-width: 1100px; margin: 0 auto; }
+.tv-frame { border: 1px solid var(--line); border-radius: 10px; overflow: hidden; background: #0d0a12; aspect-ratio: 16 / 9; display: grid; place-items: center; }
+.tv-frame img { display: block; width: 100%; height: auto; }
+.ahead { display: flex; align-items: flex-start; gap: 10px; padding: 10px 0; border-bottom: 1px solid var(--line); }
+.ahead:last-child { border-bottom: 0; }
+.ahead.here { background: #2b2314; margin: 0 -10px; padding: 10px; border-radius: 10px; border-bottom-color: transparent; }
+.ahead.maybe .t1 { opacity: .8; }
+.ahead .who2 { font-weight: 400; }
 #info-layer { position: fixed; inset: 0; z-index: 50; background: rgba(8, 5, 12, .88); display: flex; align-items: center; justify-content: center; padding: 20px; }
 .info { width: 100%; max-width: 380px; max-height: 100%; overflow-y: auto; background: var(--ink-2); border: 1px solid var(--line); border-radius: 20px; padding: 24px 20px 18px; display: flex; flex-direction: column; align-items: center; gap: 14px; text-align: center; }
 .info h2 { font-size: 2.1rem; }

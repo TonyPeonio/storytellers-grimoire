@@ -387,4 +387,115 @@ test('manual edits in review keep extras tidy', () => {
   assert.deepStrictEqual(E.validateSetup(g), []);
 });
 
+test('game styles tilt the deal but never break it', () => {
+  const freq = (style, count) => {
+    const cnt = {}, N = 1500;
+    for (let i = 0; i < N; i++) {
+      const s = E.defaultSetup(); s.count = count; s.style = style;
+      const g = E.newGame(s, E.mulberry32(i * 31 + count));
+      assert(!g.error); assert.deepStrictEqual(E.validateSetup(g), []);
+      assert.strictEqual(new Set(g.players.map(p => p.char)).size, count);
+      g.players.forEach(p => { cnt[p.char] = (cnt[p.char] || 0) + 1 / N; });
+    }
+    return cnt;
+  };
+  for (const length of ['short', 'standard', 'long']) for (const feel of ['any', 'simple', 'murky']) for (const count of [5, 9, 15]) freq({ length, feel }, count);
+  const std = freq({ length: 'standard', feel: 'any' }, 6), long = freq({ length: 'long', feel: 'any' }, 6), short = freq({ length: 'short', feel: 'any' }, 6);
+  assert(long.nun > std.nun * 1.6 && long.soldier > std.soldier * 1.6 && long.scarletwoman > std.scarletwoman * 1.6);
+  assert(long.slayer < std.slayer / 3 && long.witch < std.witch / 3);
+  assert(short.slayer > std.slayer * 2 && short.witch > std.witch * 1.6 && short.nun < std.nun / 2);
+  assert(long.slayer > 0, 'nothing is ruled out');
+  // with no lean, each Townsfolk is equally likely (3 of 12, or 2 of 12 with a Fang Gu)
+  ['oracle', 'slayer', 'nun', 'mayor'].forEach(id => assert(Math.abs(std[id] - 0.222) < 0.04, id + ' ' + std[id]));
+  const simple = freq({ length: 'standard', feel: 'simple' }, 8), murky = freq({ length: 'standard', feel: 'murky' }, 8);
+  assert(simple.imp > 0.7 && murky.imp < 0.1 && murky.drunk > simple.drunk * 2 && murky.nodashii > simple.nodashii * 4);
+  // a re-deal keeps the game's style; unknown styles fall back
+  assert.deepStrictEqual(E.cleanStyle({ length: 'epic', feel: 'murky' }), { length: 'standard', feel: 'murky' });
+  const s = E.defaultSetup(); s.count = 6; s.style = { length: 'long', feel: 'any' };
+  const g = E.newGame(s, E.mulberry32(3));
+  assert.deepStrictEqual(g.style, { length: 'long', feel: 'any' });
+  let nun = 0; const rng = E.mulberry32(77);
+  for (let i = 0; i < 600; i++) { E.rerollAll(g, rng); if (g.players.some(p => p.char === 'nun')) nun++; }
+  assert(nun / 600 > 0.38, 'reroll follows the style: ' + nun / 600);
+  const e6 = E.estimate(6, { length: 'long' }), e6s = E.estimate(6, { length: 'short' });
+  assert(e6.highMin > e6s.highMin && e6.talk === 480 && e6s.talk === 180 && e6.lowDays >= 2);
+});
+
+test('small-game house rules: evil meet, Demon holds off until night 3, small-town deal', () => {
+  const setup = E.defaultSetup(); setup.count = 6;
+  assert.deepStrictEqual(E.rulesFor(setup), { evilMeet: false, demonFrom: 2, smallTune: false });
+  setup.small = { mode: 'big' };
+  assert.deepStrictEqual(E.rulesFor(setup), { evilMeet: true, demonFrom: 3, smallTune: true });
+  setup.small = { mode: 'big', late: false };
+  assert.deepStrictEqual(E.rulesFor(setup), { evilMeet: true, demonFrom: 2, smallTune: true });
+  setup.count = 7; setup.small = { mode: 'big' };
+  assert.deepStrictEqual(E.rulesFor(setup), { evilMeet: false, demonFrom: 2, smallTune: false }); // 7+ is always standard
+
+  const big = (chars) => { const g = mk(chars); g.rules = { evilMeet: true, demonFrom: 3, smallTune: true }; return g; };
+  const g = big(['empath', 'imp', 'nun', 'poisoner', 'fortuneteller', 'saint']);
+  assert.deepStrictEqual(E.nightSteps(g), ['dusk', 'minioninfo', 'demoninfo', 'poisoner', 'empath', 'fortuneteller', 'dawn']);
+  assert.strictEqual(E.houseRules(g).length, 2);
+  E.startDay(g); E.execute(g, byChar(g, 'saint').id); g.pendingWin = null; E.startNight(g);
+  assert.deepStrictEqual(E.nightSteps(g), ['dusk', 'poisoner', 'nun', 'empath', 'fortuneteller', 'dawn']); // no Demon on night 2
+  E.startDay(g);
+  assert.strictEqual(E.alive(g).length, 5);
+  E.noExecution(g); E.startNight(g);
+  assert(E.nightSteps(g).includes('imp')); // attacks from night 3
+  const std = mk(['empath', 'imp', 'nun', 'poisoner', 'fortuneteller', 'saint']);
+  assert(!E.nightSteps(std).includes('minioninfo'));
+  E.startDay(std); E.noExecution(std); E.startNight(std);
+  assert(E.nightSteps(std).includes('imp'));
+  assert.deepStrictEqual(E.houseRules(std), []);
+
+  // the small-town deal leans away from swingy picks
+  const freq = (small) => { const cnt = {}, N = 1500; for (let i = 0; i < N; i++) { const s = E.defaultSetup(); s.count = 6; s.small = small; const gg = E.newGame(s, E.mulberry32(i * 13 + 5)); assert.deepStrictEqual(E.validateSetup(gg), []); gg.players.forEach(p => { cnt[p.char] = (cnt[p.char] || 0) + 1 / N; }); } return cnt; };
+  const a = freq({ mode: 'classic' }), b = freq({ mode: 'big' }), c = freq({ mode: 'big', tune: false });
+  assert(b.nodashii < a.nodashii / 3 && b.mayor < a.mayor / 2 && b.scarletwoman < a.scarletwoman / 2 && b.imp > a.imp * 1.5 && b.empath > a.empath * 1.3);
+  assert(Math.abs(c.nodashii - a.nodashii) < 0.06);
+  const gg = E.newGame(Object.assign(E.defaultSetup(), { count: 5, small: { mode: 'big' } }), E.mulberry32(8));
+  assert.strictEqual(gg.bluffs.length, 3);
+  assert(E.estimate(6, null, { demonFrom: 3 }).highDays > E.estimate(6, null, { demonFrom: 2 }).highDays);
+});
+
+test('look ahead: previews of tonight and of later nights', () => {
+  const g = mk(['empath', 'imp', 'oracle', 'undertaker', 'poisoner', 'ravenkeeper', 'nun', 'seamstress']);
+  const ids = (n) => E.previewNight(g, n).map(r => r.id + (r.state === 'maybe' ? '?' : ''));
+  assert.deepStrictEqual(ids(1), ['dusk', 'minioninfo', 'demoninfo', 'poisoner', 'empath', 'seamstress', 'dawn']);
+  assert.deepStrictEqual(ids(2), ['dusk', 'poisoner', 'nun', 'imp', 'ravenkeeper?', 'empath', 'undertaker?', 'oracle', 'seamstress', 'dawn']);
+  assert.strictEqual(g.night.stepId, 'dusk'); // looking ahead moves nothing
+  const row = E.previewNight(g, 1).find(r => r.id === 'minioninfo');
+  assert.deepStrictEqual(row.actors, [byChar(g, 'poisoner').id]);
+  E.startDay(g);
+  assert.deepStrictEqual(ids(2).filter(x => /undertaker/.test(x)), ['undertaker?']);
+  E.execute(g, byChar(g, 'seamstress').id);
+  assert.deepStrictEqual(ids(2), ['dusk', 'poisoner', 'nun', 'imp', 'ravenkeeper?', 'empath', 'undertaker', 'oracle', 'dawn']);
+  E.startNight(g);
+  assert.deepStrictEqual(ids(2), ['dusk', 'poisoner', 'nun', 'imp', 'ravenkeeper?', 'empath', 'undertaker', 'oracle', 'dawn']);
+  const plan = E.planDemonKill(g, byChar(g, 'imp').id, byChar(g, 'ravenkeeper').id);
+  E.applyDemonKill(g, plan, plan.options[0]);
+  assert(ids(2).includes('ravenkeeper'));
+  const fresh = E.newGame(E.defaultSetup(), E.mulberry32(4));
+  assert.strictEqual(E.previewNight(fresh, 1)[0].id, 'dusk'); // works before the game starts
+});
+
+test('reference sheet: everything in play, every bluff, the Drunk\'s false role, plus decoys', () => {
+  for (let count = 5; count <= 15; count++) for (let seed = 1; seed <= 60; seed++) {
+    const s = E.defaultSetup(); s.count = count;
+    const g = E.newGame(s, E.mulberry32(seed * 101 + count));
+    const compact = E.sheetIds(g, 'compact'), full = E.sheetIds(g, 'full');
+    const must = g.players.map(p => p.char).concat(g.bluffs, g.players.filter(p => p.believes).map(p => p.believes));
+    must.forEach(id => assert(compact.includes(id), id + ' missing'));
+    assert.strictEqual(new Set(compact).size, compact.length);
+    assert.strictEqual(full.length, 21);
+    const by = (team) => compact.filter(id => E.teamOf(g, id) === team);
+    const inPlay = (team) => g.players.filter(p => E.teamOf(g, p.char) === team).length;
+    assert(by('demon').length >= 2 && by('minion').length > inPlay('minion') - (inPlay('minion') === 3 ? 1 : 0) && by('minion').length >= 2);
+    assert(by('townsfolk').length >= Math.min(12, inPlay('townsfolk') + 2) && by('townsfolk').length >= 7);
+    assert(by('outsider').length >= 2);
+    // script order, so position says nothing about who is in play
+    const order = D.CHARACTERS.map(c => c.id);
+    assert.deepStrictEqual(compact, compact.slice().sort((x, y) => order.indexOf(x) - order.indexOf(y)));
+  }
+});
+
 console.log(passed + ' engine tests passed');
