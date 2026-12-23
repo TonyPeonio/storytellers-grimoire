@@ -15,6 +15,7 @@ function rngFrom(seed) { let a = seed >>> 0; return () => { a |= 0; a = (a + 0x6
     const page = await ctx.newPage();
     // Seed the app's own randomness too, so a failing run can be replayed exactly.
     await page.addInitScript((seed) => { let a = seed >>> 0; Math.random = () => { a |= 0; a = (a + 0x6D2B79F5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }, 99 + run);
+    await require('./mock-catalog.js').install(page);
     const pageErrors = [];
     page.on('pageerror', (e) => pageErrors.push(e.message + '\n' + (e.stack || '').split('\n').slice(0, 4).join('\n')));
     page.on('console', (m) => { if (m.type() === 'error') pageErrors.push('console: ' + m.text()); });
@@ -58,6 +59,14 @@ function rngFrom(seed) { let a = seed >>> 0; return () => { a |= 0; a = (a + 0x6
         }
         if (document.documentElement.scrollWidth > window.innerWidth + 1) out.bad.push('page scrolls sideways: ' + document.documentElement.scrollWidth + ' > ' + window.innerWidth);
         if (document.querySelector('button button')) out.bad.push('nested buttons');
+        // nothing a person needs to tap or read may hang off the side of the screen
+        for (const el of layer.querySelectorAll('button, input, select, textarea, h2, h3, .card, .sheet, .info')) {
+          const r = el.getBoundingClientRect();
+          if (r.width && r.height && !el.closest('.steps') && (r.right > window.innerWidth + 2 || r.left < -2)) { out.bad.push('off the side of the screen: <' + el.tagName.toLowerCase() + ' class="' + el.className + '"> ' + (el.textContent || '').trim().slice(0, 40)); break; }
+        }
+        for (const el of layer.querySelectorAll('.btn')) {
+          if (el.getClientRects().length && el.scrollWidth > el.clientWidth + 2) { out.bad.push('button text cut off: ' + el.textContent.trim().slice(0, 50)); break; }
+        }
         if (G.errors.length) out.bad.push('fault logged: ' + JSON.stringify(G.errors[G.errors.length - 1]).slice(0, 400));
         if (!document.querySelector('#main').children.length) out.bad.push('empty screen');
         try { if (JSON.stringify(JSON.parse(JSON.stringify(S))) !== JSON.stringify(S)) out.bad.push('state not plain JSON'); } catch (e) { out.bad.push('state cannot be saved: ' + e.message); }

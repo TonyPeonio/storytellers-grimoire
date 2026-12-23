@@ -114,6 +114,8 @@ label.field { display: flex; flex-direction: column; gap: 4px; font-size: .86rem
 .seg { display: flex; background: var(--ink); border: 1px solid var(--line); border-radius: 12px; padding: 3px; gap: 3px; }
 .seg button { flex: 1; min-height: 38px; border-radius: 9px; font-weight: 700; font-size: .9rem; text-align: center; color: var(--bone-dim); padding: 4px 8px; }
 .seg button.on { background: var(--ink-3); color: var(--bone); }
+.seg.wrap { flex-wrap: wrap; }
+.seg.wrap button { flex: 1 1 auto; padding: 4px 12px; }
 
 /* ---------- tokens ---------- */
 .disc { --s: 52px; width: var(--s); height: var(--s); border-radius: 50%; flex: none; display: grid; place-items: center; position: relative;

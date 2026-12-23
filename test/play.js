@@ -18,6 +18,7 @@ function rngFrom(seed) { let a = seed >>> 0; return () => { a |= 0; a = (a + 0x6
     const rnd = rngFrom(1000 + gi * 77);
     const ctx = await browser.newContext({ viewport: { width: 390, height: 760 }, deviceScaleFactor: 1, hasTouch: true, isMobile: true });
     const page = await ctx.newPage();
+    await require('./mock-catalog.js').install(page);
     page.on('pageerror', (e) => errors.push(`game ${gi} (${count}p) PAGEERROR ${e.message}\n${e.stack}`));
     page.on('console', (m) => { if (m.type() === 'error') errors.push(`game ${gi} CONSOLE ${m.text()}`); });
     await page.goto('file://' + path.resolve(__dirname, '../index.html'));
@@ -42,6 +43,12 @@ function rngFrom(seed) { let a = seed >>> 0; return () => { a |= 0; a = (a + 0x6
     if (count < 7 && gi % 2 === 0) await click('[data-act="small-set"][data-v="big"]');
     await click(`[data-act="style-set"][data-k="length"][data-v="${['short', 'standard', 'long'][gi % 3]}"]`);
     await click(`[data-act="style-set"][data-k="feel"][data-v="${['any', 'simple', 'murky'][Math.floor(gi / 3) % 3]}"]`);
+    if (gi % 4 === 2) {
+      await click('[data-act="edit-script"]'); await click('[data-act="custom-new"]');
+      await page.waitForSelector('#cat-results .char-row');
+      for (const q of ['lamplighter', 'bell', 'ratcatcher', 'cutpurse', 'marsh']) { await page.fill('#cat-q', q); await click('#cat-results [data-act="cat-add"]'); }
+      await click('#sheet-layer [data-act="sheet-close"]'); await click('[data-act="tab"][data-t="setup"]');
+    }
     await click('[data-act="deal"]');
     if (gi === 0) await shot('deal');
     if (gi % 3 === 0) { await click('[data-act="reroll"]'); await click('[data-act="reseat"]'); }
@@ -98,6 +105,12 @@ function rngFrom(seed) { let a = seed >>> 0; return () => { a |= 0; a = (a + 0x6
         }
         await audit('night ' + st.step + ' picked');
         if (gi % 4 === 0 && await has('#main [data-act="ahead-open"]')) { await click('#main [data-act="ahead-open"]'); await audit('look ahead'); await page.locator('#sheet-layer .seg button').nth(1).click(); await audit('look ahead next'); await click('#sheet-layer [data-act="sheet-close"]'); }
+        if (await has(`${card} [data-act="gen-mark"]`)) {
+          const marks = page.locator(`${card} [data-act="gen-mark"]`);
+          await marks.nth(Math.floor(rnd() * await marks.count())).click();
+          if (/^x_marshking/.test(st.step) && await has(`${card} [data-act="gen-kill"]`)) { await click(`${card} [data-act="gen-kill"]`); seenOpts.add('ADDED-DEMON-KILL'); }
+          seenOpts.add('ADDED-MARK');
+        }
         if (await has(`${card} [data-act="choice-confirm"]:not([disabled])`)) await click(`${card} [data-act="choice-confirm"]`);
         if (await has(`${card} .opt`)) {
           const opts = page.locator(`${card} .opt`);

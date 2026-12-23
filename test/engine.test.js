@@ -629,4 +629,52 @@ test('re-picking the decoys mid-night redoes a Dreamer answer that named a dropp
   }
 });
 
+test('added characters: lookup conversion, night order from a published sheet, setup notes, script files', () => {
+  const CAT = require('../catalog.js'), mock = require('./mock-catalog.js');
+  const cat = CAT.shape(mock.roles, mock.nightsheet, 'test');
+  assert.strictEqual(cat.roles.length, 7); assert.strictEqual(cat.skipped, 1); // the Traveller is left out
+  const get = (id) => CAT.toCharacter(cat, cat.roles.find(r => r.id === id));
+  const lamp = get('lamplighter'), bell = get('bell_ringer'), cut = get('cutpurse'), king = get('marsh_king'), rat = get('ratcatcher');
+  assert.deepStrictEqual([lamp.id, lamp.first, lamp.other, lamp.afterFirst, lamp.afterOther], ['x_lamplighter', true, true, 'poisoner', 'imp']);
+  assert.deepStrictEqual([bell.first, bell.other, bell.afterFirst], [true, false, 'empath']);
+  assert.deepStrictEqual([cut.outsiderMod, cut.setupByHand, cut.afterOther], [1, false, 'poisoner']);
+  assert.deepStrictEqual([king.outsiderMod, king.setupByHand, king.afterOther], [0, true, 'imp']);
+  assert.deepStrictEqual(king.reminders, ['Dead', 'Sunk']); assert.deepStrictEqual([rat.first, rat.other], [false, false]);
+  assert.strictEqual(get('bad<script>').id, 'x_badscript');
+  assert.strictEqual(CAT.parseSetup('x [-1 Outsider]'), -1); assert.strictEqual(CAT.parseSetup('x [+2 Outsiders]'), 2); assert.strictEqual(CAT.parseSetup('x [-1 or +1 Outsider]'), 0);
+  assert.strictEqual(CAT.guessIcon('Night Watchman', 'townsfolk'), '🌃'); assert.strictEqual(CAT.guessIcon('Zzyzx', 'demon'), '👹');
+  assert.deepStrictEqual(CAT.search(cat, 'lamp', 'all').map(r => r.id), ['lamplighter']);
+  assert.deepStrictEqual(CAT.search(cat, 'choose player', 'minion').map(r => r.id), ['cutpurse']);
+  assert(CAT.search(cat, '', 'all').length === 7);
+
+  const s = E.defaultSetup(); s.count = 7; s.custom = [lamp, bell, cut, king, rat]; s.custom.forEach(c => { s.script[c.id] = true; });
+  // also an own character with no published place, set to wake early
+  s.custom.push({ id: 'x_own', name: 'Own', team: 'townsfolk', icon: '⭐', ability: 'x', first: true, other: true, when: 'early', outsiderMod: 0 }); s.script.x_own = true;
+  const g = E.newGame(s, E.mulberry32(2));
+  assert.deepStrictEqual(E.nightOrderFor(g, 1), ['dusk', 'minioninfo', 'demoninfo', 'poisoner', 'x_lamplighter', 'witch', 'x_own', 'empath', 'x_bellringer', 'fortuneteller', 'dreamer', 'seamstress', 'dawn']);
+  const other = E.nightOrderFor(g, 2);
+  assert.deepStrictEqual(other.slice(0, 5), ['dusk', 'poisoner', 'x_cutpurse', 'nun', 'witch']);
+  assert.deepStrictEqual(other.slice(other.indexOf('imp'), other.indexOf('imp') + 3), ['imp', 'x_marshking', 'x_lamplighter']);
+  assert(other.indexOf('x_own') < other.indexOf('imp') && other.indexOf('x_own') > other.indexOf('witch'));
+  // the Cutpurse's extra Outsider is applied by the deal
+  for (let seed = 1; seed <= 200; seed++) {
+    const gg = E.newGame(s, E.mulberry32(seed));
+    assert(!gg.error); assert.deepStrictEqual(E.validateSetup(gg), []);
+    if (gg.players.some(p => p.char === 'x_cutpurse') && !gg.players.some(p => p.char === 'fanggu')) assert.strictEqual(E.actualCounts(gg).outsider, 1);
+  }
+  // a custom Demon: the Scarlet Woman takes over, and its death ends the game otherwise
+  const d = mk(['empath', 'oracle', 'slayer', 'poisoner', 'saint', 'soldier', 'mayor']);
+  d.custom = [king]; d.players[1].char = 'x_marshking'; d.players[1].align = 'evil';
+  assert(E.nightSteps(d).includes('demoninfo'));
+  E.startDay(d); E.noExecution(d); E.startNight(d);
+  assert(E.nightSteps(d).includes('x_marshking'));
+  E.startDay(d); E.execute(d, d.players[1].id);
+  assert.strictEqual(d.pendingWin.team, 'good');
+
+  const script = CAT.parseScript(JSON.stringify([{ id: '_meta', name: 'Test Night' }, 'Lamp_Lighter', { id: 'cutpurse' }, 'imp', { id: 'h1', name: 'Home Brew', team: 'outsider', ability: 'Does a thing. [+1 Outsider]', otherNight: 12, reminders: ['A'] }, 42, null]));
+  assert.deepStrictEqual([script.name, script.ids, script.homebrew.length], ['Test Night', ['lamplighter', 'cutpurse', 'imp'], 1]);
+  assert.deepStrictEqual([script.homebrew[0].id, script.homebrew[0].other, script.homebrew[0].first, script.homebrew[0].outsiderMod], ['x_h1', true, false, 1]);
+  assert.throws(() => CAT.parseScript('{"not":"a list"}')); assert.throws(() => CAT.parseScript('nonsense'));
+});
+
 console.log(passed + ' engine tests passed');

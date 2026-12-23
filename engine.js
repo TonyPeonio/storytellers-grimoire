@@ -448,15 +448,24 @@
     log(game, 'Day ' + game.dayNum + ' begins. ' + (names.length ? 'Died in the night: ' + names.join(', ') + '.' : 'No one died in the night.'));
   }
 
+  /* The night's steps in order. Added characters that carry a place from a published night sheet go straight
+     after their anchor step; the rest go in the early (before the Demon) or late slot. */
   function nightOrderFor(game, n) {
     var first = n === 1, base = first ? D.FIRST_NIGHT : D.OTHER_NIGHTS, out = [];
+    var wakes = (game.custom || []).filter(function (c) { return first ? c.first : c.other; });
+    var anchorOf = function (c) { return first ? c.afterFirst : c.afterOther; };
+    var posOf = function (c) { var v = first ? c.nFirst : c.nOther; return typeof v === 'number' ? v : 1e9; };
+    var placed = wakes.filter(function (c) { var a = anchorOf(c); return a && a !== 'dawn' && a.indexOf('custom-') !== 0 && base.indexOf(a) >= 0; })
+      .sort(function (a, b) { return posOf(a) - posOf(b); });
+    var loose = wakes.filter(function (c) { return placed.indexOf(c) < 0; });
     base.forEach(function (id) {
       if (id === 'custom-early' || id === 'custom-late') {
         var slot = id === 'custom-early' ? 'early' : 'late';
-        (game.custom || []).forEach(function (c) {
-          if ((c.when || 'late') === slot && (first ? c.first : c.other)) out.push(c.id);
-        });
-      } else out.push(id);
+        loose.forEach(function (c) { if ((c.when || 'late') === slot) out.push(c.id); });
+      } else {
+        out.push(id);
+        placed.forEach(function (c) { if (anchorOf(c) === id) out.push(c.id); });
+      }
     });
     return out;
   }

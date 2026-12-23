@@ -9,11 +9,16 @@ let passed = 0;
 (async () => {
   const browser = await chromium.launch();
   const errors = [];
+  let muted = false; // set while a test provokes a fault on purpose
+  const mock = require('./mock-catalog.js');
+  let failLookup = false;
   async function fresh() {
     const ctx = await browser.newContext({ viewport: { width: 390, height: 760 }, deviceScaleFactor: 1, hasTouch: true, isMobile: true });
     const page = await ctx.newPage();
-    page.on('pageerror', (e) => errors.push('PAGEERROR ' + e.message + '\n' + e.stack));
-    page.on('console', (m) => { if (m.type() === 'error') errors.push('CONSOLE ' + m.text()); });
+    failLookup = false;
+    await mock.install(page, { fail: () => failLookup });
+    page.on('pageerror', (e) => { if (!muted) errors.push('PAGEERROR ' + e.message + '\n' + e.stack); });
+    page.on('console', (m) => { if (m.type() === 'error' && !muted) errors.push('CONSOLE ' + m.text()); });
     await page.goto(url);
     await page.waitForFunction(() => window.__grimoire && window.__grimoire.S);
     page.click2 = (sel) => page.locator(sel).first().click();
@@ -38,6 +43,7 @@ let passed = 0;
   const next = (page) => page.click2('[data-act="night-next"]');
   async function test(name, fn) {
     const { ctx, page } = await fresh();
+    muted = false;
     try { await fn(page); passed++; }
     catch (e) { errors.push(`FAILED: ${name}\n${e.stack}`); await page.screenshot({ path: `${out}/fail-${passed}.png` }); }
     await ctx.close();
@@ -345,7 +351,7 @@ let passed = 0;
   });
 
   await test('own character: appears on the script, in the deal and in the night walk-through', async (page) => {
-    await page.click2('[data-act="edit-script"]'); await page.click2('[data-act="custom-new"]');
+    await page.click2('[data-act="edit-script"]'); await page.click2('[data-act="custom-new"]'); await page.click2('[data-act="add-tab"][data-t="own"]');
     await page.fill('#cc-name', 'Lookout'); await page.fill('#cc-icon', '🔭'); await page.fill('#cc-ability', 'Each night, you learn whether your left neighbour woke.');
     await page.selectOption('#cc-wake', 'both'); await page.selectOption('#cc-when', 'early'); await page.click2('[data-act="custom-save"]');
     assert.match(await text(page), /Lookout[\s\S]*your own/);
@@ -631,8 +637,9 @@ let passed = 0;
     const before = JSON.stringify(await state(page));
     // a step that half-changes the game and then faults
     await page.g(() => { window.__grimoire.A['night-next'] = () => { window.__grimoire.S.game.players[0].alive = false; throw new Error('test fault in a step'); }; });
-    errors.length = 0;
+    muted = true;
     await page.click2('[data-act="night-next"]');
+    muted = false;
     assert.match(await page.locator('#toast').innerText(), /put back/);
     assert.strictEqual(JSON.stringify(await state(page)), before, 'game restored exactly');
     assert.match(await text(page), /Dusk/);
@@ -653,7 +660,6 @@ let passed = 0;
     await page.reload(); await page.waitForFunction(() => window.__grimoire && window.__grimoire.S);
     assert.match(await text(page), /Who is at the table tonight/); // an unplayable save is dropped, names kept
     assert.strictEqual(await page.inputValue('#name-0'), 'Ada');
-    errors.length = 0;
   });
 
   await test('executing a player who is already dead ends the day without feeding the Undertaker', async (page) => {
@@ -683,7 +689,132 @@ let passed = 0;
     assert.strictEqual(await page.locator('#main .log-li .clink', { hasText: 'Poisoner' }).count(), 1);
   });
 
+  await test('add characters: search online, add, remove, and keep typing without losing the keyboard', async (page) => {
+    await page.click2('[data-act="edit-script"]'); await page.click2('[data-act="custom-new"]');
+    await page.waitForSelector('#cat-results .char-row');
+    assert.strictEqual(await page.locator('#cat-results .char-row').count(), 7); // the Traveller is left out
+    assert.match(await text(page, '#sheet-layer'), /The Pandemonium Institute[\s\S]*community content policy/);
+    // markup in looked-up text is shown as text, never run
+    assert.strictEqual(await page.locator('#cat-results img, #cat-results b, #cat-results i').count(), 0);
+    assert.match(await text(page, '#cat-results'), /<img src=x onerror=alert\(1\)>/);
+    await page.locator('#cat-q').pressSequentially('lamp');
+    assert.strictEqual(await page.g(() => document.activeElement.id), 'cat-q');
+    assert.strictEqual(await page.locator('#cat-results .char-row').count(), 1);
+    await page.click2('[data-act="cat-add"]');
+    assert.match(await page.locator('#toast').innerText(), /Lamplighter added/);
+    assert.match(await text(page, '#cat-results'), /Lamplighter[\s\S]*added[\s\S]*Remove/i);
+    let st = await page.g(() => window.__grimoire.S.setup);
+    assert.strictEqual(st.custom.length, 1); assert.strictEqual(st.custom[0].id, 'x_lamplighter'); assert.strictEqual(st.script.x_lamplighter, true);
+    assert.deepStrictEqual([st.custom[0].afterFirst, st.custom[0].afterOther, st.custom[0].reminders], ['poisoner', 'imp', ['Lit']]);
+    await page.fill('#cat-q', 'imp');
+    assert.match(await text(page, '#cat-results'), /Imp[\s\S]*on your script/i); // already built in: nothing to add
+    assert.strictEqual(await page.locator('#cat-results [data-act="cat-add"]').count(), 0);
+    await page.fill('#cat-q', '');
+    await page.click2('[data-act="cat-team"][data-t="demon"]');
+    assert.strictEqual(await page.locator('#cat-results .char-row').count(), 2);
+    await page.click2('[data-act="cat-add"]'); // Marsh King
+    await page.click2('[data-act="cat-team"][data-t="all"]');
+    await page.fill('#cat-q', 'zzzz'); assert.match(await text(page, '#cat-results'), /Nothing matches/);
+    await page.click2('[data-act="sheet-close"]');
+    assert.match(await text(page), /Lamplighter[\s\S]*Marsh King/);
+    await page.click2('[data-act="script-tab"][data-t="night"]');
+    assert.match(await text(page), /Poisoner\s*Lamplighter\s*Witch/); // placed by the published order
+    await page.click2('[data-act="script-tab"][data-t="chars"]');
+    // edit an added character, then remove one from the search list
+    await page.click2('[data-act="custom-edit"][data-id="x_lamplighter"]');
+    assert.strictEqual(await page.inputValue('#cc-when'), 'auto');
+    await page.fill('#cc-rem', 'Lit, Out'); await page.click2('[data-act="custom-save"]');
+    st = await page.g(() => window.__grimoire.S.setup);
+    assert.deepStrictEqual(st.custom[0].reminders, ['Lit', 'Out']); assert.strictEqual(st.custom[0].afterFirst, 'poisoner');
+    await page.click2('[data-act="custom-new"]'); await page.waitForSelector('#cat-results .char-row');
+    await page.fill('#cat-q', 'marsh'); await page.click2('[data-act="cat-remove"]');
+    assert.strictEqual((await page.g(() => window.__grimoire.S.setup.custom)).length, 1);
+    await page.reload(); await page.waitForFunction(() => window.__grimoire && window.__grimoire.S);
+    assert.strictEqual((await page.g(() => window.__grimoire.S.setup.custom))[0].name, 'Lamplighter'); // kept across visits
+  });
+
+  await test('add characters: no connection is explained, retry works, and writing your own still does', async (page) => {
+    failLookup = true; muted = true;
+    await page.click2('[data-act="edit-script"]'); await page.click2('[data-act="custom-new"]');
+    await page.waitForSelector('#cat-results .note.warn');
+    assert.match(await text(page, '#cat-results'), /Could not reach the character list/);
+    failLookup = false; muted = false;
+    await page.click2('[data-act="cat-retry"]'); await page.waitForSelector('#cat-results .char-row');
+    await page.click2('[data-act="add-tab"][data-t="own"]');
+    await page.locator('#cc-name').pressSequentially('Night Baker');
+    assert.strictEqual(await page.inputValue('#cc-icon'), '🌃'); // a symbol is suggested from the name
+    await page.fill('#cc-icon', '🥖'); await page.locator('#cc-name').press('End'); await page.locator('#cc-name').pressSequentially('s');
+    assert.strictEqual(await page.inputValue('#cc-icon'), '🥖'); // but never overwrites your own choice
+    await page.fill('#cc-ability', 'Each night, you learn if the player to your left is good.'); await page.selectOption('#cc-wake', 'both');
+    await page.fill('#cc-rem', 'Fed'); await page.click2('[data-act="custom-save"]');
+    const c = (await page.g(() => window.__grimoire.S.setup.custom))[0];
+    assert.deepStrictEqual([c.name, c.icon, c.first, c.other, c.reminders], ['Night Bakers', '🥖', true, true, ['Fed']]);
+    assert.match(await text(page), /Night Bakers[\s\S]*your own/);
+  });
+
+  await test('add characters: paste a script, make the script exactly that list, then play with it', async (page) => {
+    await page.click2('[data-act="edit-script"]'); await page.click2('[data-act="custom-new"]');
+    await page.click2('[data-act="add-tab"][data-t="paste"]');
+    await page.fill('#script-in', 'not json'); await page.click2('[data-act="script-import"]');
+    assert.match(await text(page, '#sheet-layer'), /does not look like a script file/);
+    assert.strictEqual(await page.inputValue('#script-in'), 'not json'); // what you pasted is not thrown away
+    const script = [{ id: '_meta', name: 'Test Night' }, 'lamplighter', 'bell_ringer', 'ratcatcher', 'cutpurse', 'marsh_king', 'empath', 'Fortune Teller', 'soldier', 'slayer', 'saint',
+      { id: 'own1', name: 'Gate Guard', team: 'townsfolk', ability: 'You cannot die on the first day.' }, 'nosuchthing'];
+    await page.click2('[data-act="cat-exact"]');
+    await page.fill('#script-in', JSON.stringify(script)); await page.click2('[data-act="script-import"]');
+    await page.waitForFunction(() => /could not find/.test(document.querySelector('#sheet-layer').innerText));
+    const rep = await text(page, '#script-report');
+    assert.match(rep, /"Test Night": added Gate Guard, Lamplighter, Bell Ringer, Ratcatcher, Cutpurse and Marsh King; switched on Empath, Fortune Teller, Soldier, Slayer and Saint; could not find nosuchthing/);
+    const ids = await page.g(() => window.__grimoire.E.scriptIds(window.__grimoire.S.setup).sort());
+    assert.deepStrictEqual(ids, ['empath', 'fortuneteller', 'saint', 'slayer', 'soldier', 'x_bellringer', 'x_cutpurse', 'x_lamplighter', 'x_marshking', 'x_own1', 'x_ratcatcher'].sort());
+    await page.click2('[data-act="sheet-close"]'); await page.click2('[data-act="tab"][data-t="setup"]');
+    for (let i = 0; i < 3; i++) await page.click2('[data-act="count"][data-d="-1"]'); // 5 players: 3 Townsfolk, 1 Minion, 1 Demon (+1 Outsider from the Cutpurse)
+    assert(!(await page.locator('[data-act="deal"]').isDisabled()));
+    await page.g(() => {
+      const { S, E, render } = window.__grimoire;
+      const g = E.newGame(S.setup, E.mulberry32(5));
+      ['x_lamplighter', 'x_marshking', 'x_cutpurse', 'x_ratcatcher', 'empath'].forEach((c, i) => { g.players[i].char = c; g.players[i].align = E.alignOfChar(g, c); g.players[i].believes = null; g.players[i].reminders = []; });
+      E.tidySetup(g, E.mulberry32(9)); S.game = g; S.ui.tab = 'deal'; render();
+    });
+    assert.match(await text(page), /Marsh King changes how the game is set up in a way the app cannot apply/);
+    assert.deepStrictEqual(await page.g(() => window.__grimoire.E.validateSetup(window.__grimoire.S.game)), []);
+    await page.click2('[data-act="begin-night1"]');
+    assert.match(await page.locator('.steps').innerText(), /Dusk\s*Lamplighter\s*Empath\s*Dawn/);
+    await page.click2('[data-act="night-goto"][data-id="x_lamplighter"]');
+    assert.match(await text(page), /Lamplighter[\s\S]*choose a player: you learn if they woke[\s\S]*Nod or shake your head\. \(place a reminder\)/);
+    await pickName(page, '#main', 'Dov');
+    await page.locator('#main [data-act="gen-mark"]', { hasText: 'Lit' }).click();
+    let g = await state(page);
+    assert.strictEqual(g.players[3].reminders[0].text, 'Lamplighter: Lit');
+    await page.click2('[data-act="night-goto"][data-id="dawn"]'); await page.click2('[data-act="start-day"]');
+    await page.click2('[data-act="no-exec"]'); await page.click2('[data-act="start-night"]');
+    assert.match(await page.locator('.steps').innerText(), /Dusk\s*Cutpurse\s*Marsh King\s*Lamplighter\s*Empath\s*Dawn/);
+    await page.click2('[data-act="night-goto"][data-id="x_marshking"]');
+    await pickName(page, '#main', 'Esme'); await page.click2('#main [data-act="gen-kill"]');
+    g = await state(page);
+    assert.strictEqual(g.players[4].alive, false); assert.deepStrictEqual(g.night.deaths, ['p5']);
+    assert.match(await text(page), /Esme dies to Bram \(Marsh King\)/);
+    await page.click2('[data-act="night-goto"][data-id="dawn"]');
+    assert.match(await text(page), /Last night, Esme died/);
+    // the reminder sheet offers this game's added reminders; the TV sheet and look-ahead include added characters
+    await page.click2('[data-act="tab"][data-t="town"]'); await page.locator('.tok', { hasText: 'Ada' }).click(); await page.click2('[data-act="rem-open"]');
+    assert.match(await text(page, '#sheet-layer'), /Lamplighter\s*Lit[\s\S]*Marsh King\s*Dead\s*Sunk[\s\S]*Cutpurse\s*Robbed/i);
+    await page.locator('#sheet-layer [data-act="rem-add"]', { hasText: 'Robbed' }).click();
+    assert.match(await text(page, '#sheet-layer'), /Cutpurse: Robbed/);
+    await page.click2('[data-act="sheet-close"]');
+    await page.click2('[data-act="menu"]'); await page.click2('[data-act="tv-open"]');
+    await page.waitForFunction(() => { const i = document.getElementById('tv-img'); return i && !i.hidden && i.naturalWidth === 1920; });
+    const res = await page.g(() => window.__grimoireSheet('compact'));
+    require('fs').writeFileSync(`${out}/tv-added.png`, Buffer.from(res.url.split(',')[1], 'base64'));
+    await page.click2('[data-act="tv-close"]');
+    // the Scarlet Woman rule still follows a custom Demon; executing it ends the game
+    await page.click2('[data-act="tab"][data-t="phase"]'); await page.click2('[data-act="start-day"]');
+    await page.click2('[data-act="tab"][data-t="town"]'); await page.locator('.tok', { hasText: 'Bram' }).click(); await page.click2('#sheet-layer [data-act="execute"]');
+    assert.match(await text(page), /Good wins\?[\s\S]*The Demon is dead/);
+  });
+
   await browser.close();
   console.log(errors.length ? 'ERRORS:\n' + errors.join('\n\n') : passed + ' interface scenarios passed');
+  if (!errors.length && passed !== 26) { console.log('but ' + passed + ' is not the 26 expected'); process.exit(1); }
   process.exit(errors.length ? 1 : 0);
 })();

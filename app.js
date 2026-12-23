@@ -1,14 +1,14 @@
 /* Storyteller's Grimoire: interface. State lives in S (saved) and U (this visit only). */
 (function () {
   'use strict';
-  const D = window.CT_DATA, E = window.CT_ENGINE;
+  const D = window.CT_DATA, E = window.CT_ENGINE, CAT = window.CT_CATALOG;
   const KEY = 'grimoire.v1';
-  const VERSION = '2026-12-20 d';
+  const VERSION = '2026-12-23 a';
   const rng = Math.random;
   const $ = (sel) => document.querySelector(sel);
 
   let S = null;
-  const U = { sheet: null, card: null, info: null, tv: null, nom: null, scriptTab: 'chars', reveal: false, remote: null,
+  const U = { cat: { state: 'idle', q: '', team: 'all', data: null, msg: '', exact: false }, sheet: null, card: null, info: null, tv: null, nom: null, scriptTab: 'chars', reveal: false, remote: null,
     timer: { dur: 300, left: 300, end: null, rang: false } };
   let undoStack = [];
   let hadLocal = false, touched = false, started = false;
@@ -486,6 +486,7 @@
     return `<div><p class="eyebrow">For your eyes only</p><h2>The deal</h2></div>
     <div class="card">${distGrid(ALL_TEAMS.map((t) => act[t]), ALL_TEAMS.map((t) => exp[t]))}
       ${warn.map((w) => `<p class="note warn">${esc(w)}</p>`).join('')}
+      ${g.players.map((q) => C(q.char)).filter((c) => c.setupByHand).map((c) => `<p class="note warn">${esc(c.name)} changes how the game is set up in a way the app cannot apply by itself. Read its ability and adjust the deal by hand if needed.</p>`).join('')}
       <div class="list">${g.players.map((p, i) => `<div class="li tap" role="button" tabindex="0" data-act="sheet-char" data-pid="${p.id}"><span class="seat">${i + 1}</span>${disc(p.char, 'sm')}<span class="grow stack" style="gap:1px">${playerLine(p)}</span><span class="chev">swap ›</span></div>`).join('')}</div>
       <p class="small muted">Tap a character's name to see what it does. Tap anywhere else on a row to swap that player's character by hand.</p>
       <div class="btns"><button class="btn sm" data-act="reroll">Deal again</button><button class="btn sm" data-act="reseat">Same characters, new seats</button></div>
@@ -798,8 +799,18 @@
           ${first ? todo('Day one: give the town a few minutes to talk before you open nominations.') : ''}`;
       }
       default: {
-        const c = C(id);
-        return `<h2>${esc(c.name)}</h2>${actor(p)}${impairNote(p)}<p>${esc(c.ability)}</p>${todo('Wake ' + esc(p.name) + ' and run this ability. Use reminders on the Town tab to keep track of anything it changes.')}`;
+        const c = C(id), st = peek(id), note = first ? c.firstNote : c.otherNote;
+        const sel = st.sel[0] ? P(st.sel[0]) : null;
+        const marks = [['poisoned', 'Poisoned'], ['drunk', 'Drunk'], ['protected', 'Safe from the Demon']].concat((c.reminders || []).map((r) => ['custom', r]));
+        return `<h2>${esc(c.name)}</h2>${actor(p)}${impairNote(p)}<p>${esc(c.ability)}</p>
+          ${note ? `<p class="note">${esc(note.replace(/:reminder:/g, '(place a reminder)'))}</p>` : ''}
+          ${todo('Wake ' + esc(p.name) + ' and run this ability. If it affects someone, tap them below to record it.')}
+          ${picksGrid(id, { max: 1 })}
+          ${sel ? `<div class="stack"><span class="eyebrow">${esc(sel.name)}</span><div class="btns">
+            ${sel.alive ? `<button class="btn sm danger" data-act="gen-kill" data-step="${esc(id)}">Dies tonight</button>` : ''}
+            ${marks.map((m) => `<button class="btn sm" data-act="gen-mark" data-step="${esc(id)}" data-kind="${m[0]}" data-text="${esc(m[1])}">${esc(m[1])}</button>`).join('')}</div>
+            <p class="small muted">Reminders placed here stay until you remove them from the player's token, except Safe from the Demon, which clears at dawn.</p></div>` : ''}
+          ${st.text ? `<p class="note ok">${lk(st.text)}</p>` : ''}`;
       }
     }
   }
@@ -889,14 +900,10 @@
 
   // ---------- script ----------
   function nightList(first) {
-    const st = S.setup, g = G();
-    const ids = listIds();
-    const custom = g ? g.custom : st.custom;
-    const base = first ? D.FIRST_NIGHT : D.OTHER_NIGHTS, out = [];
-    base.forEach((id) => {
-      if (id === 'custom-early' || id === 'custom-late') {
-        custom.forEach((c) => { if ((c.when || 'late') === id.slice(7) && (first ? c.first : c.other) && ids.indexOf(c.id) >= 0) out.push(c.name); });
-      } else if (id === 'dusk') out.push('Dusk: everyone closes their eyes');
+    const g = G(), ids = listIds(), out = [];
+    // The same order the night walk-through uses, so the two can never disagree.
+    E.nightOrderFor({ custom: g ? g.custom : S.setup.custom }, first ? 1 : 2).forEach((id) => {
+      if (id === 'dusk') out.push('Dusk: everyone closes their eyes');
       else if (id === 'dawn') out.push('Dawn: announce who died');
       else if (id === 'minioninfo') out.push('Minions learn the Demon (7 or more players)');
       else if (id === 'demoninfo') out.push('Demon learns the Minions and three bluffs (7 or more players)');
@@ -922,7 +929,7 @@
       if (!list.length) return '';
       const on = list.filter((c) => ids.indexOf(c.id) >= 0).length;
       return `<div class="card"><div class="team-h c-${t}">${D.TEAMS[t].plural}<small>${editing ? on + ' on the script' : ''}</small></div>
-        <div>${list.map((c) => `<div class="char-row">${disc(c.id, 'sm')}<div class="grow"><span class="t1">${esc(c.name)}</span>${c.house ? ' <span class="tag">house character</span>' : ''}${c.id.indexOf('x_') === 0 ? ' <span class="tag">your own</span>' : ''}<p>${esc(c.ability)}</p>
+        <div>${list.map((c) => `<div class="char-row">${disc(c.id, 'sm')}<div class="grow"><span class="t1">${esc(c.name)}</span>${c.house ? ' <span class="tag">house character</span>' : ''}${c.id.indexOf('x_') === 0 ? ` <span class="tag">${c.from === 'online' || c.from === 'script' ? 'added' : 'your own'}</span>` : ''}<p>${esc(c.ability)}</p>
           ${editing && c.id.indexOf('x_') === 0 ? `<button class="btn sm" style="margin-top:6px" data-act="custom-edit" data-id="${esc(c.id)}">Edit</button>` : ''}</div>
           ${editing ? `<button class="switch ${ids.indexOf(c.id) >= 0 ? 'on' : ''}" data-act="toggle-char" data-id="${esc(c.id)}" role="switch" aria-checked="${ids.indexOf(c.id) >= 0}" aria-label="${esc(c.name)} on the script"></button>` : ''}</div>`).join('')}</div></div>`;
     }).join('');
@@ -941,7 +948,7 @@
     return `<div class="card"><h3>Is this script balanced?</h3>
       <p class="small">${cannot.length ? 'Not for every table: it cannot fill a game of ' + listAnd(cannot.map(String)) + ' players. Switch more characters on to fix that.' : 'Yes, as it stands it fills every game from 5 to 15 players.'}${notes.length ? ' ' + linkNames('Worth knowing: ' + notes.join(', and ') + ', so sharp players can work those out.') : ''}</p>
       <p class="small muted">${houseOff.length ? linkNames('For more variety, switch on the house ' + (houseOff.length > 1 ? 'characters' : 'character') + ' below (' + listAnd(houseOff.map((c) => c.name)) + ', written for this app and not playtested), or add characters of your own.') : 'You can also add characters of your own.'}</p>
-      <button class="btn sm" data-act="custom-new">Add your own character</button></div>`;
+      <button class="btn primary block col" data-act="custom-new">Add characters<span class="sub">Search online, paste a script, or write your own</span></button></div>`;
   }
   function guideHtml() {
     const WATCH = [
@@ -1142,25 +1149,93 @@
       <claude-share></claude-share></div>
       <p class="small muted">Version ${VERSION}. Your game is saved on this device as you go, and the screen stays awake during a game where the phone allows it. Unofficial helper for running Blood on the Clocktower in person; not affiliated with The Pandemonium Institute.</p>`);
   }
-  function sheetCustom(sh) {
+  function customForm(sh) {
     const c = sh.char;
     const opt = (v, label, cur) => `<option value="${v}" ${String(cur) === String(v) ? 'selected' : ''}>${label}</option>`;
     const wake = c.first && c.other ? 'both' : c.first ? 'first' : c.other ? 'other' : 'none';
-    return sheetWrap(sh.isNew ? 'Add a character' : 'Edit character', `
-      <label class="field" for="cc-name">Name<input type="text" id="cc-name" value="${esc(c.name)}" maxlength="24" autocomplete="off"></label>
-      <div class="row"><label class="field" for="cc-icon" style="width:96px">Symbol<input type="text" id="cc-icon" value="${esc(c.icon)}" maxlength="4" autocomplete="off"></label>
+    const placed = !!(c.afterFirst || c.afterOther);
+    return `
+      <label class="field" for="cc-name">Name<input type="text" id="cc-name" data-in="ccname" value="${esc(c.name)}" maxlength="40" autocomplete="off" autocapitalize="words"></label>
+      <div class="row"><label class="field" for="cc-icon" style="width:96px">Symbol<input type="text" id="cc-icon" data-in="ccicon" ${c.icon ? 'data-touched="1"' : ''} value="${esc(c.icon)}" maxlength="8" autocomplete="off"></label>
       <label class="field grow" for="cc-team">Type<select id="cc-team">${ALL_TEAMS.map((t) => opt(t, teamName(t), c.team)).join('')}</select></label></div>
-      <label class="field" for="cc-ability">Ability, as you would read it to a player<textarea id="cc-ability" maxlength="300">${esc(c.ability)}</textarea></label>
+      <label class="field" for="cc-ability">Ability, as you would read it to a player<textarea id="cc-ability" maxlength="400">${esc(c.ability)}</textarea></label>
       <label class="field" for="cc-wake">Wakes at night<select id="cc-wake">${opt('none', 'Never', wake)}${opt('first', 'First night only', wake)}${opt('other', 'Every night except the first', wake)}${opt('both', 'Every night', wake)}</select></label>
-      <label class="field" for="cc-when">Position in the night<select id="cc-when">${opt('early', 'Before the Demon acts', c.when)}${opt('late', 'After the Demon acts', c.when)}</select></label>
+      <label class="field" for="cc-when">Position in the night<select id="cc-when">${placed ? opt('auto', 'Where the published night order puts it', 'auto') : ''}${opt('early', 'Before the Demon acts', placed ? '' : c.when)}${opt('late', 'After the Demon acts', placed ? '' : c.when)}</select></label>
       <label class="field" for="cc-mod">Effect on setup<select id="cc-mod">${opt(0, 'None', c.outsiderMod)}${opt(1, 'One extra Outsider, one fewer Townsfolk', c.outsiderMod)}${opt(2, 'Two extra Outsiders, two fewer Townsfolk', c.outsiderMod)}${opt(-1, 'One fewer Outsider, one extra Townsfolk', c.outsiderMod)}</select></label>
-      <p class="small muted">The app will wake this character at the right time and show its ability. You resolve what it does, using reminders on the Town tab.</p>
-      <div class="btns"><button class="btn primary" data-act="custom-save">Save character</button>${sh.isNew ? '' : '<button class="btn danger" data-act="custom-del">Delete</button>'}</div>`);
+      <label class="field" for="cc-rem">Reminders to offer, separated by commas<input type="text" id="cc-rem" value="${esc((c.reminders || []).join(', '))}" maxlength="200" autocomplete="off" placeholder="e.g. Chosen, No ability"></label>
+      <p class="small muted">The app wakes this character at the right time and shows its ability, with quick buttons to mark a death or place a reminder. You decide what the ability does.</p>
+      <div class="btns"><button class="btn primary" data-act="custom-save">Save character</button>${sh.isNew ? '' : '<button class="btn danger" data-act="custom-del">Delete</button>'}</div>`;
+  }
+  function sheetCustom(sh) { return sheetWrap('Edit ' + (sh.char.name || 'character'), customForm(sh)); }
+
+  // ---------- adding characters: search online, paste a script, or write your own ----------
+  const builtIn = (id) => D.CHARACTERS.filter((c) => c.id === id)[0] || null;
+  const added = (id) => S.setup.custom.filter((c) => c.id === id)[0] || null;
+  function ensureCatalog() {
+    const cat = U.cat;
+    if (cat.state === 'ready' || cat.state === 'loading') return;
+    cat.state = 'loading'; cat.msg = '';
+    CAT.load().then((data) => { cat.data = data; cat.state = 'ready'; }, (err) => {
+      cat.state = 'error';
+      cat.msg = window.claude ? 'The online lookup cannot run inside Claude, which blocks pages from reaching other sites. Open the app at its own web address to search, or write the character yourself here.'
+        : 'Could not reach the character list. Check your connection and try again, or write the character yourself.';
+      if (!window.claude) noteError('catalogue', err);
+    }).then(() => { if (U.sheet && U.sheet.type === 'addchar') { if (document.activeElement && document.activeElement.id === 'cat-q') paintResults(); else renderSheet(); } });
+  }
+  function catResults() {
+    const cat = U.cat;
+    if (cat.state === 'idle' || cat.state === 'loading') return '<p class="muted">Looking up characters…</p>';
+    if (cat.state === 'error') return `<p class="note warn">${esc(cat.msg)}</p><button class="btn sm" data-act="cat-retry">Try again</button>`;
+    const hits = CAT.search(cat.data, cat.q, cat.team), shown = hits.slice(0, 30);
+    if (!hits.length) return '<p class="muted">Nothing matches. Try fewer or different words, or write the character yourself.</p>';
+    return `<p class="small muted">${hits.length > shown.length ? 'Showing 30 of ' + hits.length + '. Type more to narrow it down.' : plural(hits.length, 'character')}</p>
+      <div>${shown.map((r) => {
+        const id = 'x_' + CAT.normId(r.id), own = builtIn(CAT.normId(r.id)), mine = added(id);
+        const on = own ? !!S.setup.script[own.id] : !!mine && S.setup.script[id] !== false;
+        const btn = own ? (on ? '<span class="tag ok">on your script</span>' : `<button class="btn sm" data-act="cat-on" data-id="${esc(own.id)}">Switch on</button>`)
+          : mine ? `<button class="btn sm" data-act="cat-remove" data-id="${esc(id)}">Remove</button>` : `<button class="btn sm primary" data-act="cat-add" data-id="${esc(r.id)}">Add</button>`;
+        return `<div class="char-row"><span class="disc sm t-${r.team}"><span class="ico">${esc(mine ? mine.icon : own ? own.icon : CAT.guessIcon(r.name, r.team))}</span></span>
+          <div class="grow"><span class="t1">${esc(CAT.clean(r.name, 40))}</span> <span class="small c-${r.team}">${teamName(r.team)}</span>${mine ? ' <span class="tag ok">added</span>' : ''}<p>${esc(CAT.clean(r.ability, 400))}</p></div>${btn}</div>`;
+      }).join('')}</div>`;
+  }
+  function paintResults() { const el = document.getElementById('cat-results'); if (el) el.innerHTML = catResults(); }
+  function sheetAddChar(sh) {
+    const cat = U.cat;
+    const tabs = `<div class="seg" role="group" aria-label="How to add">${[['find', 'Search online'], ['paste', 'Paste a script'], ['own', 'Write your own']].map((t) => `<button class="${sh.tab === t[0] ? 'on' : ''}" data-act="add-tab" data-t="${t[0]}" aria-pressed="${sh.tab === t[0]}">${t[1]}</button>`).join('')}</div>`;
+    const credit = `<p class="small muted">Character details are looked up live from the game publisher's files for tool makers. They belong to The Pandemonium Institute and are used under its <a href="${CAT.POLICY}" target="_blank" rel="noopener">community content policy</a>. Only the characters you add are kept, on this device.</p>`;
+    let body = '';
+    if (sh.tab === 'own') body = customForm(sh);
+    else if (sh.tab === 'paste') {
+      body = `<p class="small muted">Paste the contents of a script file: a JSON list of character names, as made by the official script tool and most script sites.</p>
+        <label class="field" for="script-in">Script<textarea id="script-in" placeholder='["chef", "empath", "imp"]' autocapitalize="off" autocomplete="off" spellcheck="false"></textarea></label>
+        <div class="char-row"><div class="grow"><span class="t1">Make my script exactly this list</span><p>Switches off everything that is not in the pasted script. Leave off to add to what you have.</p></div>
+          <button class="switch ${cat.exact ? 'on' : ''}" data-act="cat-exact" role="switch" aria-checked="${cat.exact}" aria-label="Make my script exactly this list"></button></div>
+        <button class="btn primary block" data-act="script-import">Add from this script</button>
+        ${cat.report ? `<p class="note ${cat.reportBad ? 'warn' : 'ok'}" id="script-report">${esc(cat.report)}</p>` : ''}${credit}`;
+    } else {
+      body = `<label class="field" for="cat-q">Search by name, or by what it does<input type="text" id="cat-q" data-in="catq" value="${esc(cat.q)}" placeholder="e.g. protect, learn, poison" autocomplete="off" autocapitalize="off" enterkeyhint="search"></label>
+        <div class="seg wrap" role="group" aria-label="Type">${[['all', 'All']].concat(ALL_TEAMS.map((t) => [t, D.TEAMS[t].plural])).map((t) => `<button class="${cat.team === t[0] ? 'on' : ''}" data-act="cat-team" data-t="${t[0]}" aria-pressed="${cat.team === t[0]}">${t[1]}</button>`).join('')}</div>
+        <div id="cat-results">${catResults()}</div>
+        <p class="small muted">Travellers and Fabled are left out: the app does not run them yet.</p>${credit}`;
+    }
+    return sheetWrap('Add characters', tabs + body);
+  }
+  /* Add one catalogue character to the script being set up. Returns its name, or '' if it could not be added. */
+  function addFromCatalog(rawId) {
+    const role = U.cat.data.roles.filter((r) => r.id === rawId)[0];
+    if (!role) return '';
+    const c = CAT.toCharacter(U.cat.data, role);
+    if (builtIn(CAT.normId(role.id)) || !c.name) return '';
+    const list = S.setup.custom, i = list.findIndex((x) => x.id === c.id);
+    if (i >= 0) list[i] = Object.assign({}, c, { icon: list[i].icon }); else list.push(c);
+    S.setup.script[c.id] = true;
+    return c.name;
   }
   function renderSheet() {
     const layer = $('#sheet-layer');
     // A sheet about the game cannot outlive the game.
-    if (U.sheet && !G() && ['menu', 'custom', 'confirm', 'backup', 'report', 'msg'].indexOf(U.sheet.type) < 0) { U.sheet = null; U.nom = null; }
+    if (U.sheet && !G() && ['menu', 'custom', 'addchar', 'confirm', 'backup', 'report', 'msg'].indexOf(U.sheet.type) < 0) { U.sheet = null; U.nom = null; }
+    if (U.sheet && G() && (U.sheet.type === 'addchar' || U.sheet.type === 'custom')) U.sheet = null; // the script is locked during a game
     const sh = U.sheet;
     if (!sh) { layer.innerHTML = ''; lastSheet = ''; return; }
     const g = G();
@@ -1172,6 +1247,7 @@
     else if (sh.type === 'herring') html = sheetWrap('Red herring', `<p class="small muted">One good player who reads as a Demon to the Fortune Teller.</p><div class="picks">${g.players.map((p, i) => `<button class="pk ${E.hasMark(p, 'redherring') ? 'on' : ''}" data-act="herring-set" data-pid="${p.id}" ${p.align === 'good' ? '' : 'disabled'}><span class="s">${i + 1}</span><span class="n">${esc(p.name)}</span></button>`).join('')}</div>`);
     else if (sh.type === 'reminder') html = sheetWrap('Reminder for ' + P(sh.pid).name, `<div class="stack">
         ${[['poisoned', 'Poisoned', 'Ability stops working'], ['drunk', 'Drunk', 'Ability stops working'], ['protected', 'Safe from the Demon', 'Clears at dawn'], ['cursed', 'Witch-cursed', 'Dies if they nominate', 'witch'], ['redherring', 'Red herring', 'Reads as a Demon to the Fortune Teller', 'fortuneteller']].filter((r) => !r[3] || inPlayNow(r[3])).map((r) => `<button class="btn block col" data-act="rem-add" data-pid="${sh.pid}" data-kind="${r[0]}" data-text="${r[1]}">${r[1]}<span class="sub">${r[2]}</span></button>`).join('')}</div>
+        ${g.players.map((q) => C(q.char)).filter((c, i, arr) => (c.reminders || []).length && arr.indexOf(c) === i).map((c) => `<div class="stack"><span class="eyebrow">${esc(c.name)}</span><div class="btns">${c.reminders.map((r) => `<button class="btn sm" data-act="rem-add" data-pid="${sh.pid}" data-kind="custom" data-text="${esc(c.name + ': ' + r)}">${esc(r)}</button>`).join('')}</div></div>`).join('')}
         <label class="field" for="rem-text">Or write your own<input type="text" id="rem-text" maxlength="30" placeholder="e.g. Claimed Empath" autocomplete="off"></label>
         <button class="btn block" data-act="rem-add-custom" data-pid="${sh.pid}">Add this note</button>
         <p class="small muted">Reminders you add by hand stay until you remove them.</p>`);
@@ -1183,13 +1259,14 @@
         <textarea id="report-out" readonly aria-label="Problem report">${esc(reportText())}</textarea>
         <div class="btns"><button class="btn primary" data-act="report-copy">Copy the report</button>${errLog.length ? '<button class="btn" data-act="report-clear">Clear the fault log</button>' : ''}</div>`);
     else if (sh.type === 'custom') html = sheetCustom(sh);
+    else if (sh.type === 'addchar') html = sheetAddChar(sh);
     else if (sh.type === 'confirm') html = sheetWrap(sh.title, `<p>${esc(sh.text)}</p><div class="btns"><button class="btn ${sh.danger ? 'danger' : 'primary'}" data-act="${sh.act}">${esc(sh.yes)}</button><button class="btn" data-act="sheet-close">Cancel</button></div>`);
     else if (sh.type === 'end') html = sheetWrap('End the game', `<p>Who won?</p><div class="btns"><button class="btn" data-act="end-set" data-team="good">Good wins</button><button class="btn" data-act="end-set" data-team="evil">Evil wins</button></div>`);
     else if (sh.type === 'msg') html = sheetWrap('Message for a player', `<label class="field" for="msg-text">What should the card say?<textarea id="msg-text" maxlength="140" placeholder="e.g. Did you nominate today?"></textarea></label><button class="btn primary block" data-act="msg-show">Show it full screen</button>`);
     else if (sh.type === 'backup') html = sheetWrap('Back up or move this game', `<p class="small muted">Copy this code to keep a backup, or to carry the game to another device. It contains every secret, so keep it away from players.</p>
         <textarea id="backup-out" readonly aria-label="Save code">${esc(JSON.stringify(S))}</textarea><button class="btn block" data-act="backup-copy">Copy the code</button>
         <label class="field" for="backup-in">Restore from a code<textarea id="backup-in" placeholder="Paste a save code here"></textarea></label><button class="btn block" data-act="backup-load">Restore</button>`);
-    const key = sh.type + (sh.pid || '') + (sh.n || '') + (U.nom ? U.nom.step : '');
+    const key = sh.type + (sh.pid || '') + (sh.n || '') + (sh.tab || '') + (U.nom ? U.nom.step : '');
     const old = layer.querySelector('.sheet-body');
     const keep = old && key === lastSheet ? old.scrollTop : 0;
     layer.innerHTML = html;
@@ -1322,15 +1399,52 @@
     'edit-script'() { S.ui.tab = 'script'; U.scriptTab = 'chars'; render(); $('#main').scrollTop = 0; },
     'script-tab'(d) { U.scriptTab = d.t; render(); $('#main').scrollTop = 0; },
     'toggle-char'(d) { const on = E.scriptIds(S.setup).indexOf(d.id) >= 0; S.setup.script[d.id] = !on; save(); render(); },
-    'custom-new'() { U.sheet = { type: 'custom', isNew: true, char: { id: 'x_' + E.uid(''), name: '', team: 'townsfolk', icon: '⭐', ability: '', first: false, other: false, when: 'late', outsiderMod: 0 } }; renderSheet(); },
+    'custom-new'() { U.cat.q = ''; U.cat.team = 'all'; U.cat.report = ''; U.sheet = { type: 'addchar', tab: 'find', isNew: true, char: blankChar() }; renderSheet(); ensureCatalog(); },
+    'add-tab'(d) { U.sheet.tab = d.t; if (d.t === 'own' && !U.sheet.char) U.sheet.char = blankChar(); U.cat.report = ''; renderSheet(); if (d.t === 'find') ensureCatalog(); },
+    'cat-team'(d) { U.cat.team = d.t; renderSheet(); },
+    'cat-retry'() { U.cat.state = 'idle'; CAT.reset(); renderSheet(); ensureCatalog(); },
+    'cat-exact'() { U.cat.exact = !U.cat.exact; const keep = document.getElementById('script-in').value; renderSheet(); document.getElementById('script-in').value = keep; },
+    'cat-add'(d) { const name = addFromCatalog(d.id); if (name) { save(); render(); toast(name + ' added to your script.'); } },
+    'cat-remove'(d) { S.setup.custom = S.setup.custom.filter((x) => x.id !== d.id); delete S.setup.script[d.id]; save(); render(); },
+    'cat-on'(d) { S.setup.script[d.id] = true; save(); render(); },
+    'script-import'() {
+      const cat = U.cat, text = document.getElementById('script-in').value.trim();
+      let parsed = null;
+      try { parsed = CAT.parseScript(text); } catch (e) { parsed = null; }
+      if (!parsed || (!parsed.ids.length && !parsed.homebrew.length)) { cat.report = 'That does not look like a script file. It should be a list in square brackets.'; cat.reportBad = true; renderSheet(); document.getElementById('script-in').value = text; return; }
+      const finish = () => {
+        const wanted = [], addedNames = [], onNames = [], missing = [];
+        parsed.homebrew.forEach((c) => { const list = S.setup.custom, i = list.findIndex((x) => x.id === c.id); if (i >= 0) list[i] = c; else list.push(c); S.setup.script[c.id] = true; wanted.push(c.id); addedNames.push(c.name); });
+        parsed.ids.forEach((id) => {
+          const own = builtIn(id);
+          if (own) { S.setup.script[own.id] = true; wanted.push(own.id); onNames.push(own.name); return; }
+          const role = cat.data ? cat.data.roles.filter((r) => CAT.normId(r.id) === id)[0] : null;
+          const name = role ? addFromCatalog(role.id) : '';
+          if (name) { wanted.push('x_' + id); addedNames.push(name); } else if (added('x_' + id)) { S.setup.script['x_' + id] = true; wanted.push('x_' + id); onNames.push(added('x_' + id).name); } else missing.push(id);
+        });
+        if (cat.exact && wanted.length) E.scriptIds(S.setup).forEach((id) => { if (wanted.indexOf(id) < 0) S.setup.script[id] = false; });
+        cat.reportBad = missing.length > 0;
+        cat.report = (parsed.name ? '"' + parsed.name + '": ' : '') + [addedNames.length ? 'added ' + listAnd(addedNames) : '', onNames.length ? 'switched on ' + listAnd(onNames) : '',
+          missing.length ? 'could not find ' + listAnd(missing) + (cat.state === 'error' ? ' (the online list could not be reached)' : ' (Travellers and Fabled are not supported)') : ''].filter(Boolean).join('; ') + '.';
+        save(); render();
+      };
+      const needsLookup = parsed.ids.some((id) => !builtIn(id) && !added('x_' + id));
+      if (!needsLookup || cat.state === 'ready') { finish(); return; }
+      cat.report = 'Looking up characters…'; cat.reportBad = false; renderSheet(); document.getElementById('script-in').value = text;
+      CAT.load().then((data) => { cat.data = data; cat.state = 'ready'; }, () => { cat.state = 'error'; }).then(() => { try { finish(); } catch (e) { noteError('script import', e); } });
+    },
     'custom-edit'(d) { const c = S.setup.custom.filter((x) => x.id === d.id)[0]; if (c) { U.sheet = { type: 'custom', isNew: false, char: JSON.parse(JSON.stringify(c)) }; renderSheet(); } },
     'custom-save'() {
       const c = U.sheet.char, val = (id) => document.getElementById(id).value;
       const name = val('cc-name').trim();
       if (!name) { toast('Give the character a name.'); return; }
       const wake = val('cc-wake');
-      Object.assign(c, { name: name, icon: val('cc-icon').trim() || '⭐', team: val('cc-team'), ability: val('cc-ability').trim(),
-        first: wake === 'first' || wake === 'both', other: wake === 'other' || wake === 'both', when: val('cc-when'), outsiderMod: Number(val('cc-mod')) });
+      const when = val('cc-when');
+      Object.assign(c, { name: name, icon: val('cc-icon').trim() || CAT.guessIcon(name, val('cc-team')), team: val('cc-team'), ability: val('cc-ability').trim(),
+        first: wake === 'first' || wake === 'both', other: wake === 'other' || wake === 'both', outsiderMod: Number(val('cc-mod')),
+        reminders: val('cc-rem').split(',').map((r) => r.trim().slice(0, 40)).filter(Boolean).slice(0, 8) });
+      if (when !== 'auto') { c.when = when; delete c.afterFirst; delete c.afterOther; }
+      if (c.outsiderMod) c.setupByHand = false;
       const list = S.setup.custom, i = list.findIndex((x) => x.id === c.id);
       if (i >= 0) list[i] = c; else { list.push(c); S.setup.script[c.id] = true; }
       U.sheet = null; save(); render(); toast(name + ' saved.');
@@ -1410,6 +1524,23 @@
         else { if (st.sel.length >= max) st.sel.shift(); st.sel.push(d.pid); }
         delete st.show; delete st.bounce; delete st.good; delete st.evil;
         if (d.step === 'dreamer' && st.sel.length) { const pair = E.dreamerInfo(G(), st.sel[0], rng); st.good = pair.good; st.evil = pair.evil; }
+      });
+    },
+    'gen-kill'(d) {
+      commit(() => {
+        const g = G(), st = pk(d.step), t = P(st.sel[0]), a = stepActor(d.step);
+        if (!t || !t.alive) return;
+        st.text = t.name + ' dies' + (a ? ' to ' + a.name + ' (' + cname(d.step) + ')' : '') + '.';
+        E.log(g, st.text); E.killPlayer(g, t.id, 'ability');
+      });
+    },
+    'gen-mark'(d) {
+      commit(() => {
+        const g = G(), st = pk(d.step), t = P(st.sel[0]), a = stepActor(d.step);
+        if (!t) return;
+        E.addMark(g, t, { kind: d.kind, src: d.step, by: a ? a.id : null, text: d.kind === 'custom' ? cname(d.step) + ': ' + d.text : d.text, exp: d.kind === 'protected' ? 'dawn' : null });
+        st.text = t.name + ' is marked "' + d.text + '"' + (a ? ' by ' + a.name + ' (' + cname(d.step) + ')' : '') + '.';
+        E.log(g, st.text);
       });
     },
     'choice-confirm'(d) {
@@ -1523,6 +1654,7 @@
     'remote-load'() { pushUndo(); S = normalize(U.remote); U.remote = null; cloud.hold = false; saveLocal(); render(); toast('Loaded.'); },
     'remote-skip'() { U.remote = null; cloud.hold = false; scheduleCloud(); render(); }
   };
+  function blankChar() { return { id: 'x_' + E.uid(''), name: '', team: 'townsfolk', icon: '', ability: '', first: false, other: false, when: 'late', outsiderMod: 0, reminders: [] }; }
   function advanceTrigger() {
     const nm = U.nom;
     if (!nm) return;
@@ -1579,6 +1711,9 @@
   document.addEventListener('input', guard('input', (ev) => {
     const el = ev.target, k = el.dataset && el.dataset.in;
     if (!k) return;
+    if (k === 'catq') { U.cat.q = el.value; paintResults(); return; }
+    if (k === 'ccicon') { el.dataset.touched = '1'; return; }
+    if (k === 'ccname') { const ic = document.getElementById('cc-icon'), team = document.getElementById('cc-team'); if (ic && !ic.dataset.touched) ic.value = el.value.trim() ? CAT.guessIcon(el.value, team ? team.value : 'townsfolk') : ''; return; }
     if (k === 'name') { S.setup.names[Number(el.dataset.i)] = el.value; save(); }
     else if (k === 'pname') {
       const p = P(el.dataset.pid);
