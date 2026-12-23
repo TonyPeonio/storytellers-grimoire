@@ -30,7 +30,7 @@ body {
   background: var(--ink);
   color: var(--bone);
   font-family: var(--font-body);
-  font-size: 17px;
+  font-size: 1.0625rem;
   line-height: 1.38;
   -webkit-text-size-adjust: 100%;
   -webkit-tap-highlight-color: transparent;
@@ -187,6 +187,13 @@ label.field { display: flex; flex-direction: column; gap: 4px; font-size: .86rem
 .stp { flex: none; min-height: 36px; padding: 4px 12px; border-radius: 99px; border: 1px solid var(--line); font-size: .84rem; font-weight: 700; color: var(--bone-dim); white-space: nowrap; display: flex; align-items: center; gap: 5px; }
 .stp.done { color: var(--ok); border-color: #2f5a3a; }
 .stp.on { background: var(--brass); border-color: var(--brass); color: var(--brass-ink); }
+.stp.off { border-style: dashed; }
+.who3 { font-weight: 400; opacity: .85; }
+.who3::before { content: "·"; margin: 0 4px 0 1px; }
+.block-pip { position: absolute; bottom: -7px; left: 50%; transform: translateX(-50%); z-index: 3; height: 18px; padding: 0 7px; border-radius: 9px; font-size: .62rem; font-weight: 700; display: grid; place-items: center; white-space: nowrap; background: var(--brass); color: var(--brass-ink); border: 1.5px solid var(--ink); }
+.offdot { width: 8px; height: 8px; border-radius: 50%; background: var(--warn); flex: none; }
+.stp.on .offdot { background: #7a2a12; }
+.told { border-left: 3px solid var(--brass); padding: 2px 0 2px 10px; display: flex; flex-direction: column; gap: 2px; }
 .actor { display: flex; align-items: center; gap: 14px; }
 .actor .who { font-family: var(--font-display); font-weight: 700; font-size: 1.7rem; line-height: 1; }
 .tags { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 5px; }

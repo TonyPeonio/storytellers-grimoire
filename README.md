@@ -9,6 +9,10 @@ A phone-sized web app for the person running an in-person social deduction game 
 - Track the town on a round token view, and run nominations, votes and executions by day.
 - Tap any character name for a reminder of what it does.
 - Add characters three ways: search online, paste a script file, or write your own.
+- Keeps a record of what you showed each player, and reminds you of it the next night.
+- Warns at dawn if a step was skipped, such as a Demon who never chose.
+- Seat players from a typed or pasted list; names from earlier games are suggested.
+- Text size, past games, and a result you can copy to share.
 - For 5 or 6 players, switch on "big-game feel": three explained house rules that make a small table play more like a full one.
 - Look ahead at the whole night, or the next one, without leaving the step you are on.
 - Make a 1920x1080 picture of tonight's characters, with decoys mixed in, to put on a TV.
@@ -64,7 +68,11 @@ GAMES=44 node test/play.js
 RUNS=40 STEPS=1500 node test/monkey.js
 ```
 
-The first needs only Node. The others need Playwright with Chromium. `play.js` plays whole games through the real screens and flags any character shown that is not on the game's list. `monkey.js` taps at random on every screen and checks after each tap that nothing broke.
+```bash
+OLD=/path/to/earlier/versions node test/upgrade.js
+```
+
+The first needs only Node. The others need Playwright with Chromium. `play.js` plays whole games through the real screens and flags any character shown that is not on the game's list. `monkey.js` taps at random on every screen and checks after each tap that nothing broke. `upgrade.js` opens saves made by earlier versions (one folder per version under `OLD`) and deliberately damaged saves, and checks the app still starts and plays.
 
 If something goes wrong during a real game, the app puts the last step back and logs the fault. **Menu → Report a problem** gives a report to copy.
 

@@ -14,13 +14,18 @@ const nightsheet = {
   firstNight: ['dusk', 'minioninfo', 'demoninfo', 'poisoner', 'lamplighter', 'empath', 'bell_ringer', 'dawn'],
   otherNight: ['dusk', 'poisoner', 'cutpurse', 'imp', 'marsh_king', 'lamplighter', 'empath', 'dawn']
 };
+// Invented pair rulings, in the same shape as the real file.
+const jinxes = [
+  { id: 'lamplighter', jinx: [{ id: 'marsh_king', reason: 'If the Marsh King is in play, the Lamplighter learns nothing on the first night.' }, { id: 'imp', reason: 'The Imp cannot choose the Lamplighter on a night the lamp is lit.' }] },
+  { id: 'marsh_king', jinx: [{ id: 'lamplighter', reason: 'A duplicate of the first pair, listed from the other side.' }, { id: 'wanderer', reason: 'Involves a type the app does not run.' }] }
+];
 async function install(page, opts = {}) {
   await page.route(/botc-release|release\.botc\.app/, async (route) => {
     if (opts.fail && opts.fail()) return route.abort();
     const url = route.request().url();
-    const body = /roles\.json/.test(url) ? roles : /nightsheet\.json/.test(url) ? nightsheet : null;
+    const body = /roles\.json/.test(url) ? roles : /nightsheet\.json/.test(url) ? nightsheet : /jinxes\.json/.test(url) ? jinxes : null;
     if (!body) return route.fulfill({ status: 404, body: 'not found' });
     return route.fulfill({ status: 200, contentType: 'application/json', headers: { 'access-control-allow-origin': '*' }, body: JSON.stringify(body) });
   });
 }
-module.exports = { roles, nightsheet, install };
+module.exports = { roles, nightsheet, jinxes, install };

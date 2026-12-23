@@ -3,7 +3,8 @@
   'use strict';
   const D = window.CT_DATA, E = window.CT_ENGINE, CAT = window.CT_CATALOG;
   const KEY = 'grimoire.v1';
-  const VERSION = '2026-12-23 a';
+  const TEXT_SIZES = { normal: '100%', large: '112.5%', larger: '125%' };
+  const VERSION = '2026-12-23 b';
   const rng = Math.random;
   const $ = (sel) => document.querySelector(sel);
 
@@ -41,58 +42,146 @@
   const teamName = (t) => D.TEAMS[t].name;
 
   function fresh() {
-    return { v: 1, savedAt: 0, setup: E.defaultSetup(), game: null, ui: { tab: 'setup', townView: 'st' } };
+    return { v: 1, savedAt: 0, setup: E.defaultSetup(), game: null, known: [], history: [], ui: { tab: 'setup', townView: 'st', text: 'normal', tipSeen: false } };
   }
+  // ---------- loading: repair what can be repaired, refuse what cannot be played ----------
+  const isObj = (x) => !!x && typeof x === 'object' && !Array.isArray(x);
+  const str = (x, max) => (typeof x === 'string' ? x.slice(0, max || 400) : '');
+  const TEAM_NAMES = ['townsfolk', 'outsider', 'minion', 'demon'];
+  const MARK_KINDS = ['poisoned', 'drunk', 'protected', 'cursed', 'redherring', 'custom'];
+  /* Characters the Storyteller added: keep the well-formed ones, with every field the right type. */
+  function soundCustom(list) {
+    const seen = {};
+    return (Array.isArray(list) ? list : []).filter((c) => isObj(c) && typeof c.id === 'string' && /^x_[A-Za-z0-9_]+$/.test(c.id) && !seen[c.id] && str(c.name).trim() && TEAM_NAMES.indexOf(c.team) >= 0 && (seen[c.id] = true)).map((c) => {
+      const out = { id: c.id, name: str(c.name, 40), team: c.team, icon: str(c.icon, 8) || '⭐', ability: str(c.ability, 400), first: !!c.first, other: !!c.other,
+        when: c.when === 'early' ? 'early' : 'late', outsiderMod: Math.max(-2, Math.min(2, Number(c.outsiderMod) | 0)), setupByHand: !!c.setupByHand,
+        reminders: (Array.isArray(c.reminders) ? c.reminders : []).filter((r) => typeof r === 'string' && r).slice(0, 8).map((r) => r.slice(0, 40)) };
+      if (typeof c.afterFirst === 'string') { out.afterFirst = c.afterFirst; out.nFirst = Number(c.nFirst) || 0; }
+      if (typeof c.afterOther === 'string') { out.afterOther = c.afterOther; out.nOther = Number(c.nOther) || 0; }
+      if (str(c.firstNote)) out.firstNote = str(c.firstNote, 700);
+      if (str(c.otherNote)) out.otherNote = str(c.otherNote, 700);
+      if (c.from === 'online' || c.from === 'script') out.from = c.from;
+      return out;
+    });
+  }
+  const soundJinxes = (list) => (Array.isArray(list) ? list : []).filter((j) => isObj(j) && typeof j.a === 'string' && typeof j.b === 'string' && str(j.text)).map((j) => ({ a: j.a, b: j.b, text: str(j.text, 500) }));
   /* Fill in anything a saved game might lack, and refuse one that cannot be played. */
   function soundGame(g) {
     try {
-      if (!g || !Array.isArray(g.players) || g.players.length < 1 || typeof g.phase !== 'string') return false;
-      g.custom = Array.isArray(g.custom) ? g.custom : [];
+      if (!isObj(g) || !Array.isArray(g.players) || g.players.length < 1 || ['review', 'reveal', 'night', 'day', 'over'].indexOf(g.phase) < 0) return false;
+      g.custom = soundCustom(g.custom);
+      const ids = {};
+      const known = (id) => typeof id === 'string' && !!E.ch(g, id);
       g.players.forEach((p) => {
-        if (!p || !p.id || typeof p.name !== 'string' || !E.ch(g, p.char)) throw new Error('bad player');
-        p.reminders = Array.isArray(p.reminders) ? p.reminders : [];
-        p.used = p.used || {}; p.notes = p.notes || '';
+        if (!isObj(p) || typeof p.id !== 'string' || !p.id || ids[p.id] || typeof p.name !== 'string' || !known(p.char)) throw new Error('bad player');
+        ids[p.id] = true;
+        p.name = p.name.slice(0, 40) || 'Player';
+        p.reminders = (Array.isArray(p.reminders) ? p.reminders : []).filter(isObj).map((r) => ({ id: str(r.id) || E.uid('r'), kind: MARK_KINDS.indexOf(r.kind) >= 0 ? r.kind : 'custom',
+          src: str(r.src) || 'st', by: typeof r.by === 'string' ? r.by : null, text: str(r.text, 60) || 'Reminder', exp: typeof r.exp === 'number' || r.exp === 'dawn' ? r.exp : null }));
+        p.used = isObj(p.used) ? p.used : {};
+        p.notes = str(p.notes, 2000);
+        p.shown = (Array.isArray(p.shown) ? p.shown : []).filter((e) => isObj(e) && known(e.step) && str(e.text)).map((e) => ({ n: e.n | 0, step: e.step, text: str(e.text, 300) }));
         if (typeof p.alive !== 'boolean') p.alive = true;
         if (typeof p.ghostVote !== 'boolean') p.ghostVote = true;
         if (p.align !== 'good' && p.align !== 'evil') p.align = E.alignOfChar(g, p.char);
-        if (p.char === 'drunk' && !E.ch(g, p.believes)) p.believes = null;
+        if (!known(p.believes)) p.believes = null;
+        p.needsTold = !!p.needsTold;
+        p.died = isObj(p.died) ? p.died : null;
       });
+      const pid = (id) => typeof id === 'string' && !!ids[id];
+      const chars = (list) => (Array.isArray(list) ? list : []).filter(known);
       g.count = g.players.length;
-      g.scriptIds = (Array.isArray(g.scriptIds) ? g.scriptIds : []).filter((id) => E.ch(g, id));
-      g.bluffs = (Array.isArray(g.bluffs) ? g.bluffs : []).filter((id) => E.ch(g, id));
-      g.log = Array.isArray(g.log) ? g.log : [];
-      g.flags = Object.assign({ fangJumped: false, nunSpent: false, sabUsed: false }, g.flags || {});
-      g.lastNightDeaths = Array.isArray(g.lastNightDeaths) ? g.lastNightDeaths.filter((id) => E.P(g, id)) : [];
-      if (g.lastExecuted && !E.P(g, g.lastExecuted.pid)) g.lastExecuted = null;
-      g.nightNum = g.nightNum | 0; g.dayNum = g.dayNum | 0; g.revealIdx = g.revealIdx | 0;
-      if (['review', 'reveal', 'night', 'day', 'over'].indexOf(g.phase) < 0) return false;
-      if (g.phase === 'night' && !g.night) return false;
-      if (g.phase === 'day' && !g.day) return false;
-      if (g.night) { g.night.picks = g.night.picks || {}; g.night.done = g.night.done || {}; g.night.deaths = (g.night.deaths || []).filter((id) => E.P(g, id)); g.night.stepId = g.night.stepId || 'dusk'; }
-      if (g.day) { g.day.noms = (g.day.noms || []).filter((n) => E.P(g, n.by) && E.P(g, n.on)); g.day.high = g.day.high | 0; if (g.day.block && !E.P(g, g.day.block.pid)) g.day.block = null; }
+      if (!D.DIST[g.count]) return false;
+      g.id = str(g.id) || E.uid('g');
+      g.scriptIds = chars(g.scriptIds); g.bluffs = chars(g.bluffs).slice(0, 3);
+      if (Array.isArray(g.sheetDecoys)) g.sheetDecoys = chars(g.sheetDecoys);
+      if (g.sheetCore !== undefined) g.sheetCore = chars(g.sheetCore);
+      if (g.sheetMode !== 'full') delete g.sheetMode;
+      g.style = E.cleanStyle(g.style);
+      g.rules = isObj(g.rules) ? { evilMeet: !!g.rules.evilMeet, demonFrom: g.rules.demonFrom === 3 ? 3 : 2, smallTune: !!g.rules.smallTune } : { evilMeet: false, demonFrom: 2, smallTune: false };
+      g.jinxes = soundJinxes(g.jinxes).filter((j) => known(j.a) && known(j.b));
+      g.log = (Array.isArray(g.log) ? g.log : []).filter((l) => isObj(l) && str(l.text)).map((l) => ({ when: str(l.when, 20) || 'Earlier', text: str(l.text, 400) })).slice(-400);
+      g.flags = { fangJumped: !!(g.flags && g.flags.fangJumped), nunSpent: !!(g.flags && g.flags.nunSpent), sabUsed: !!(g.flags && g.flags.sabUsed) };
+      g.lastNightDeaths = (Array.isArray(g.lastNightDeaths) ? g.lastNightDeaths : []).filter(pid);
+      g.lastExecuted = isObj(g.lastExecuted) && pid(g.lastExecuted.pid) && known(g.lastExecuted.char) ? { pid: g.lastExecuted.pid, char: g.lastExecuted.char, dayNum: g.lastExecuted.dayNum | 0 } : null;
+      g.nightNum = Math.max(0, g.nightNum | 0); g.dayNum = Math.max(0, g.dayNum | 0); g.revealIdx = Math.max(0, g.revealIdx | 0);
+      g.pendingWin = isObj(g.pendingWin) && (g.pendingWin.team === 'good' || g.pendingWin.team === 'evil') ? { team: g.pendingWin.team, reason: str(g.pendingWin.reason) } : null;
+      g.winner = g.winner === 'good' || g.winner === 'evil' ? g.winner : null;
+      g.winReason = str(g.winReason);
+      if (g.phase === 'over' && !g.winner) return false;
+      if ((g.phase === 'night' || g.phase === 'day') && g.nightNum < 1) return false;
+      if (g.phase === 'night') {
+        if (!isObj(g.night)) return false;
+        const n = g.night, picks = {};
+        Object.keys(isObj(n.picks) ? n.picks : {}).forEach((k) => {
+          const st = n.picks[k];
+          if (!isObj(st)) return;
+          st.sel = (Array.isArray(st.sel) ? st.sel : []).filter(pid).slice(0, 2);
+          ['show', 'good', 'evil'].forEach((f) => { if (st[f] !== undefined && !known(st[f])) delete st[f]; });
+          if (st.actor !== undefined && !pid(st.actor)) delete st.actor;
+          if (st.text !== undefined) st.text = str(st.text);
+          if (st.val !== undefined) st.val = Math.max(0, st.val | 0);
+          picks[k] = st;
+        });
+        n.picks = picks; n.done = isObj(n.done) ? n.done : {}; n.deaths = (Array.isArray(n.deaths) ? n.deaths : []).filter(pid); n.num = g.nightNum;
+        if (typeof n.stepId !== 'string' || E.nightOrder(g).indexOf(n.stepId) < 0) n.stepId = 'dusk';
+        g.day = null;
+      } else if (g.night !== null && g.night !== undefined) g.night = null;
+      if (g.phase === 'day') {
+        if (!isObj(g.day)) return false;
+        const d = g.day;
+        d.noms = (Array.isArray(d.noms) ? d.noms : []).filter((m) => isObj(m) && pid(m.by) && pid(m.on)).map((m) => ({ id: str(m.id) || E.uid('n'), by: m.by, on: m.on,
+          voters: Array.isArray(m.voters) ? m.voters.filter(pid) : null, count: typeof m.count === 'number' ? m.count : null,
+          result: ['open', 'block', 'tie', 'fail', 'cancelled', 'nun'].indexOf(m.result) >= 0 ? m.result : 'cancelled' }));
+        d.noms.forEach((m) => { if (m.result !== 'open' && m.result !== 'cancelled' && m.result !== 'nun' && m.count === null) m.result = 'cancelled'; });
+        d.high = Math.max(0, d.high | 0);
+        d.block = isObj(d.block) && pid(d.block.pid) && typeof d.block.votes === 'number' ? { pid: d.block.pid, votes: d.block.votes } : null;
+        d.ended = !!d.ended;
+        d.executed = pid(d.executed) ? d.executed : null;
+        d.execDied = pid(d.execDied) ? d.execDied : (d.execDied === undefined ? undefined : null);
+        if (d.execDied === undefined) delete d.execDied;
+        d.num = g.dayNum;
+      } else if (g.phase !== 'over' && g.day) g.day = null;
+      // A game dealt before the app kept a per-game character list plays with the whole script.
+      if (!g.sheetDecoys) { g.sheetDecoys = []; g.sheetMode = 'full'; }
       return true;
     } catch (e) { return false; }
   }
-  function normalize(s) {
+  function normalizeInner(s) {
     const f = fresh();
-    if (!s || s.v !== 1 || typeof s !== 'object') return f;
-    s.setup = s.setup || f.setup;
-    s.setup.names = (s.setup.names || []).concat(f.setup.names).slice(0, D.MAX_PLAYERS);
-    s.setup.script = Object.assign({}, f.setup.script, s.setup.script || {});
-    s.setup.custom = s.setup.custom || [];
-    s.setup.style = E.cleanStyle(s.setup.style);
-    s.setup.small = E.cleanSmall(s.setup.small);
-    s.setup.count = Math.max(D.MIN_PLAYERS, Math.min(D.MAX_PLAYERS, s.setup.count | 0 || 8));
-    s.ui = Object.assign({}, f.ui, s.ui || {});
-    if (s.game && !soundGame(s.game)) s.game = null;
-    // A game dealt before the app kept a per-game character list plays with the whole script.
-    if (s.game && !s.game.sheetDecoys) { s.game.sheetDecoys = []; s.game.sheetMode = 'full'; }
-    return s;
+    if (!isObj(s) || s.v !== 1) return f;
+    const su = isObj(s.setup) ? s.setup : {};
+    const names = (Array.isArray(su.names) ? su.names : []).map((n) => str(n, 20));
+    const custom = soundCustom(su.custom);
+    const script = Object.assign({}, f.setup.script);
+    if (isObj(su.script)) Object.keys(su.script).forEach((k) => { if ((script[k] !== undefined || custom.some((c) => c.id === k)) && typeof su.script[k] === 'boolean') script[k] = su.script[k]; });
+    const setup = { count: Math.max(D.MIN_PLAYERS, Math.min(D.MAX_PLAYERS, (su.count | 0) || 8)), names: names.concat(f.setup.names.filter((n) => names.indexOf(n) < 0)).slice(0, D.MAX_PLAYERS),
+      script: script, custom: custom, style: E.cleanStyle(su.style), small: E.cleanSmall(su.small), jinxes: soundJinxes(su.jinxes) };
+    while (setup.names.length < D.MAX_PLAYERS) setup.names.push('');
+    const ui = isObj(s.ui) ? s.ui : {};
+    const out = { v: 1, savedAt: Number(s.savedAt) || 0, setup: setup, game: null,
+      known: (Array.isArray(s.known) ? s.known : []).filter((n) => typeof n === 'string' && n).map((n) => n.slice(0, 20)).slice(0, 80),
+      history: (Array.isArray(s.history) ? s.history : []).filter((h) => isObj(h) && Array.isArray(h.players) && (h.winner === 'good' || h.winner === 'evil'))
+        .map((h) => ({ at: Number(h.at) || 0, id: str(h.id), winner: h.winner, reason: str(h.reason), nights: h.nights | 0, count: h.players.length,
+          players: h.players.filter(isObj).map((p) => ({ name: str(p.name, 40), char: str(p.char, 40), team: TEAM_NAMES.indexOf(p.team) >= 0 ? p.team : 'townsfolk', believes: str(p.believes, 40), alive: !!p.alive })) })).slice(0, 30),
+      ui: { tab: str(ui.tab, 20) || 'setup', townView: ui.townView === 'pub' ? 'pub' : 'st', text: TEXT_SIZES[ui.text] !== undefined ? ui.text : 'normal', tipSeen: !!ui.tipSeen } };
+    if (s.game && soundGame(s.game)) out.game = s.game;
+    return out;
+  }
+  /* Whatever was saved, the app must open. A save that cannot be read at all gives a clean start. */
+  function normalize(s) {
+    try { return normalizeInner(s); }
+    catch (e) { noteError('load', e); return fresh(); }
   }
 
   // ---------- persistence ----------
+  let saveWarned = false;
   function saveLocal() {
-    try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) { /* storage may be unavailable */ }
+    try { localStorage.setItem(KEY, JSON.stringify(S)); }
+    catch (e) {
+      // Private browsing or a full phone: say so once, since nothing else would show it.
+      if (!saveWarned && !window.claude) { saveWarned = true; setTimeout(() => toast('This phone is not letting the app save. Keep this page open, and use Menu, Back up, to copy your game.'), 50); }
+    }
     try { localStorage.setItem(KEY + '.undo', JSON.stringify(undoStack.slice(-25))); } catch (e) { /* too large or unavailable */ }
   }
   function save() {
@@ -101,12 +190,16 @@
     saveLocal();
     scheduleCloud();
   }
+  function readUndo() {
+    try { const u = JSON.parse(localStorage.getItem(KEY + '.undo') || '[]'); return Array.isArray(u) ? u.filter((x) => typeof x === 'string').slice(-40) : []; }
+    catch (e) { return []; }
+  }
   function loadLocal() {
     try {
       const raw = localStorage.getItem(KEY);
       if (!raw) return null;
       const s = JSON.parse(raw);
-      try { undoStack = JSON.parse(localStorage.getItem(KEY + '.undo') || '[]') || []; } catch (e) { undoStack = []; }
+      undoStack = readUndo();
       return s;
     } catch (e) { return null; }
   }
@@ -192,8 +285,10 @@
   function undo() {
     const raw = undoStack.pop();
     if (!raw) { toast('Nothing to undo.'); return; }
-    const prev = JSON.parse(raw);
-    S.game = prev.game; S.ui.tab = prev.tab;
+    let prev = null;
+    try { prev = JSON.parse(raw); } catch (e) { prev = null; }
+    if (!isObj(prev) || (prev.game && !soundGame(prev.game))) { toast('That earlier step could not be read, so it was skipped.'); render(); return; }
+    S.game = prev.game || null; S.ui.tab = str(prev.tab, 20) || 'setup';
     U.sheet = null; U.nom = null; U.card = null; U.reveal = false; U.info = null; U.tv = null;
     save(); render(); renderInfo(); renderTv(); toast('Undone.');
   }
@@ -310,6 +405,7 @@
   let lastView = '', lastSheet = '';
   function render() {
     if (!S) return;
+    document.documentElement.style.fontSize = TEXT_SIZES[S.ui.text] || '100%';
     const tab = currentTab();
     const g = G();
     const hidden = g && g.phase === 'reveal';
@@ -434,9 +530,31 @@
       : `<p class="small muted">Big-game feel adds three house rules that make ${st.count} players play more like a full table: the evil team meets, the Demon holds off for a night, and the deal avoids characters that swing a tiny game. Each one is explained and can be switched off.</p>`}
     </div>`;
   }
+  /* On an iPhone in Safari, the app is safer and nicer from the Home Screen. Say so once. */
+  function installTip() {
+    let show = false;
+    try { show = !window.claude && !S.ui.tipSeen && /iPhone|iPad|iPod/.test(navigator.userAgent) && navigator.standalone === false; } catch (e) { show = false; }
+    if (!show) return '';
+    return `<div class="banner" id="install-tip"><b>Put this on your Home Screen</b>
+      <p class="small">Tap the Share button, then Add to Home Screen. It then opens full screen, works with no signal, and your saved names and games are safe from Safari's clean-ups.</p>
+      <button class="btn sm" data-act="tip-seen">Got it</button></div>`;
+  }
   function talkTimer() {
     const g = G(), sec = E.estimate(g ? g.count : S.setup.count, g ? g.style : S.setup.style).talk;
     return { dur: sec, left: sec, end: null, rang: false };
+  }
+  /* The discussion timer is remembered for the day it belongs to, so a reload or a locked phone does not reset it. */
+  function keepTimer() {
+    const g = G();
+    try { localStorage.setItem(KEY + '.timer', JSON.stringify({ game: g ? g.id : '', day: g ? g.dayNum : 0, t: U.timer })); } catch (e) { /* optional */ }
+  }
+  function restoreTimer() {
+    const g = G();
+    try {
+      const saved = JSON.parse(localStorage.getItem(KEY + '.timer') || 'null');
+      if (g && g.phase === 'day' && saved && saved.game === g.id && saved.day === g.dayNum && saved.t && typeof saved.t.dur === 'number') { U.timer = saved.t; return; }
+    } catch (e) { /* fall through */ }
+    U.timer = talkTimer();
   }
   function vSetup() {
     const st = S.setup, dist = D.DIST[st.count];
@@ -444,11 +562,13 @@
     const check = E.rollBag({ count: st.count, script: ids, custom: st.custom, rng: E.mulberry32(7) });
     let rows = '';
     for (let i = 0; i < st.count; i++) {
-      rows += `<div class="li"><span class="seat">${i + 1}</span><input type="text" id="name-${i}" class="grow" data-in="name" data-i="${i}" value="${esc(st.names[i] || '')}" placeholder="Player ${i + 1}" maxlength="20" autocomplete="off" autocapitalize="words" enterkeyhint="next" aria-label="Name for seat ${i + 1}">
+      rows += `<div class="li"><span class="seat">${i + 1}</span><input type="text" id="name-${i}" class="grow" data-in="name" data-i="${i}" list="known-names" value="${esc(st.names[i] || '')}" placeholder="Player ${i + 1}" maxlength="20" autocomplete="off" autocapitalize="words" enterkeyhint="next" aria-label="Name for seat ${i + 1}">
         <button class="mini" data-act="move" data-i="${i}" data-d="-1" ${i === 0 ? 'disabled' : ''} aria-label="Move up">↑</button>
         <button class="mini" data-act="move" data-i="${i}" data-d="1" ${i === st.count - 1 ? 'disabled' : ''} aria-label="Move down">↓</button></div>`;
     }
     return `<div><p class="eyebrow">New game</p><h2>Who is at the table tonight?</h2></div>
+    ${installTip()}
+    <datalist id="known-names">${S.known.map((n) => `<option value="${esc(n)}"></option>`).join('')}</datalist>
     <div class="card">
       <div class="row"><div class="grow"><h3>Players</h3><p class="small muted">5 to 15, not counting you.</p></div>
         <div class="stepper"><button data-act="count" data-d="-1" aria-label="One fewer player" ${st.count <= D.MIN_PLAYERS ? 'disabled' : ''}>−</button><span class="val num" id="count-val">${st.count}</span><button data-act="count" data-d="1" aria-label="One more player" ${st.count >= D.MAX_PLAYERS ? 'disabled' : ''}>+</button></div></div>
@@ -461,7 +581,7 @@
     <div class="card">
       <div><h3>Seating</h3><p class="small muted">Seat 1 can be anyone. Carry on clockwise around the circle.</p></div>
       <div class="list">${rows}</div>
-      <div class="btns"><button class="btn sm" data-act="shuffle-seats">Shuffle the seating</button></div>
+      <div class="btns"><button class="btn sm" data-act="names-open">Type or paste a list</button><button class="btn sm" data-act="shuffle-seats">Shuffle the seating</button></div>
     </div>
     <div class="card">
       <div class="row"><div class="grow"><h3>Script</h3><p class="small muted">${plural(ids.length, 'character')} to draw from</p></div><button class="btn sm" data-act="edit-script">View and edit</button></div>
@@ -501,6 +621,7 @@
       ${drunk ? `<div class="li tap" role="button" tabindex="0" data-act="sheet-believes" data-pid="${drunk.id}"><span class="grow stack" style="gap:1px"><span class="t1">The Drunk's false character</span><span class="t2">${esc(drunk.name)} will be told they are the ${cl(drunk.believes)}</span></span><span class="chev">change ›</span></div>` : ''}
       </div>
     </div>
+    ${jinxesAmong(g.players.map((q) => q.char)).length ? `<div class="card"><h3>Special rulings in this game</h3>${jinxesAmong(g.players.map((q) => q.char)).map((j) => `<p class="note warn">${cl(j.a)} and ${cl(j.b)}: ${esc(j.text)}</p>`).join('')}</div>` : ''}
     ${E.houseRules(g).length ? `<div class="card"><h3>House rules for this game</h3><ol class="plain">${E.houseRules(g).map((r) => `<li>${esc(r)}</li>`).join('')}</ol><p class="small muted">Tell the table before you start.</p></div>` : ''}
     <div class="card"><h3>Before you start</h3>
       <button class="btn block col" data-act="tv-open">Make the sheet for the TV<span class="sub">A picture of tonight's characters, with decoys, for everyone to see</span></button>
@@ -590,10 +711,11 @@
         pips = kinds.length ? `<span class="pips">${kinds.map((k) => `<span class="pip ${k}">${k === 'told' ? '!' : (PIPS[k] || '•')}</span>`).join('')}</span>` : '';
       }
       const vote = p.alive ? '' : `<span class="vote-pip ${p.ghostVote ? '' : 'spent'}">vote</span>`;
+      const onBlock = g.phase === 'day' && g.day && g.day.block && g.day.block.pid === p.id ? `<span class="block-pip">${g.day.block.votes} votes</span>` : '';
       const label = pub ? '' : `<span class="cn">${esc(c.name)}${p.char === 'drunk' ? ' (' + esc(cname(p.believes)) + ')' : ''}</span>`;
       const inner = pub ? `<span class="seatn">${i + 1}</span>` : `<span class="ico">${esc(c.icon)}</span>`;
-      return `<button class="tok ${pub ? '' : 't-' + c.team} ${p.alive ? '' : 'dead'} ${!pub && acting.indexOf(p.id) >= 0 ? 'acting' : ''}" style="left:${(W / 2 + pts[i][0]).toFixed(1)}px;top:${(H / 2 + pts[i][1]).toFixed(1)}px" data-act="player" data-pid="${p.id}" aria-label="${esc(p.name)}${pub ? '' : ', ' + esc(c.name)}${p.alive ? '' : ', dead'}">
-        <span class="disc" style="--s:${size}px">${inner}${pips}${vote}</span><span class="pn">${esc(p.name)}</span>${label}</button>`;
+      return `<button class="tok ${pub ? '' : 't-' + c.team} ${p.alive ? '' : 'dead'} ${!pub && acting.indexOf(p.id) >= 0 ? 'acting' : ''}" style="left:${(W / 2 + pts[i][0]).toFixed(1)}px;top:${(H / 2 + pts[i][1]).toFixed(1)}px" data-act="player" data-pid="${p.id}" aria-label="${esc(p.name)}${pub ? '' : ', ' + esc(c.name)}${p.alive ? '' : ', dead'}${onBlock ? ', about to be executed' : ''}">
+        <span class="disc" style="--s:${size}px">${inner}${pips}${vote}${onBlock}</span><span class="pn">${esc(p.name)}</span>${label}</button>`;
     }).join('');
     const aliveN = E.alive(g).length;
     const title = g.phase === 'night' ? 'Night ' + g.nightNum : g.phase === 'day' ? 'Day ' + g.dayNum : (g.winner === 'good' ? 'Good won' : 'Evil won');
@@ -622,6 +744,13 @@
     if (['dusk', 'dawn', 'minioninfo', 'demoninfo', 'told-pre', 'told-post'].indexOf(id) >= 0) return null;
     return E.livingHolder(g, id);
   }
+  function missedHtml() {
+    const missed = E.missedSteps(G());
+    if (!missed.length) return '';
+    return `<div class="banner" id="missed"><b>Before the town wakes: ${missed.length === 1 ? 'one step looks' : missed.length + ' steps look'} undone.</b>
+      ${missed.map((m) => { const a = stepActor(m.id); return `<div class="row"><span class="grow">${esc(stepTitle(m.id))}${a ? ' · ' + esc(a.name) : ''} <span class="small muted">${m.why}</span></span><button class="btn sm" data-act="night-goto" data-id="${esc(m.id)}">Go</button></div>`; }).join('')}
+      <p class="small muted">Skip this if you left them out on purpose.</p></div>`;
+  }
   function toldBlock() {
     const g = G();
     const list = g.players.filter((p) => p.needsTold && p.alive);
@@ -629,14 +758,26 @@
     return `<div class="stack">${list.map((p) => `<div class="card flat"><p><b>${esc(p.name)}</b> is now the ${cl(p.char)} and does not know it yet. Wake them and show them.</p>
       <div class="btns"><button class="btn primary sm" data-act="card-youare" data-pid="${p.id}">Show ${esc(p.name)} the card</button><button class="btn sm" data-act="told" data-pid="${p.id}">They know now</button></div></div>`).join('')}</div>`;
   }
+  /* Offered only when the ability is not working: fill in a believable wrong answer in one tap. */
+  const falseBtn = (id, p) => (E.impaired(G(), p) ? `<button class="btn sm block" data-act="show-false" data-step="${esc(id)}">Their ability is not working: suggest a false answer</button>` : '');
   const whatLink = (id) => `<p class="small" style="margin-top:-6px">${cl(id, 'What does the ' + cname(id) + ' do?')}</p>`;
+  /* What this player was shown for this step on earlier nights and tonight, to help the Storyteller stay consistent. */
+  function shownBefore(p, id) {
+    const list = (p.shown || []).filter((e) => e.step === id).slice(-3);
+    if (!list.length) return '';
+    return `<div class="told"><span class="eyebrow">What you have shown ${esc(p.name)}</span>${list.map((e) => `<p class="small">${e.n === G().nightNum ? 'Tonight' : 'Night ' + e.n}: ${lk(e.text)}</p>`).join('')}</div>`;
+  }
+  const falseNote = (wrong, truth) => (wrong ? ' (false: ' + truth + ')' : '');
+  const noteAttrs = (id, p, note) => `data-step="${esc(id)}" data-pid="${p.id}" data-note="${esc(note)}"`;
   function numberStep(id, p, truth, max, lines, question) {
     const st = peek(id), val = st.val === undefined ? truth : st.val;
-    return `${actor(p)}${impairNote(p)}${todo('Wake ' + esc(p.name) + ' and show them a number.')}
+    const lie = truth > 0 ? truth - 1 : Math.min(max, truth + 1);
+    return `${actor(p)}${impairNote(p)}${shownBefore(p, id)}${todo('Wake ' + esc(p.name) + ' and show them a number.')}
       ${lines.map((l) => `<p class="note">${lk(l)}</p>`).join('')}
       <div class="answer"><button class="mini" data-act="num" data-step="${id}" data-d="-1" data-truth="${truth}" data-max="${max}" aria-label="Lower">−</button><span class="val num">${val}</span><button class="mini" data-act="num" data-step="${id}" data-d="1" data-truth="${truth}" data-max="${max}" aria-label="Higher">+</button></div>
       <p class="small center ${val === truth ? 'c-ok' : 'c-warn'}">${val === truth ? 'This is the true answer.' : 'The true answer is ' + truth + '. You are about to show a false number.'}</p>
-      <button class="btn primary block" data-act="card-num" data-val="${val}" data-title="${esc(question)}">Show ${esc(p.name)} the number</button>
+      ${E.impaired(G(), p) && val === truth && lie !== truth ? `<button class="btn sm block" data-act="num-set" data-step="${id}" data-v="${lie}">Their ability is not working: use ${lie} instead</button>` : ''}
+      <button class="btn primary block" data-act="card-num" data-val="${val}" data-title="${esc(question)}" ${noteAttrs(id, p, question + ': ' + val + falseNote(val !== truth, 'the true answer was ' + truth))}>Show ${esc(p.name)} the number</button>
       ${todo('Then put them back to sleep.')}`;
   }
   function choiceStep(id, p, cfg) {
@@ -730,7 +871,8 @@
           const t = P(st.sel[0]), show = st.show || t.char;
           out += `<p class="note">${esc(t.name)} is the ${cl(t.char)}.${t.char === 'recluse' ? ' The Recluse may register as a Minion or Demon.' : ''}</p>
             <label class="field" for="rk-show">Character to show${charSelect('rk-show', show, ALL_TEAMS, 'set-show:' + id)}</label>${whatLink(show)}
-            <button class="btn primary block" data-act="card-char" data-char="${esc(show)}" data-title="${esc(t.name)} is the">Show ${esc(p.name)} the character</button>`;
+            ${falseBtn(id, p)}
+            <button class="btn primary block" data-act="card-char" data-char="${esc(show)}" data-title="${esc(t.name)} is the" ${noteAttrs(id, p, t.name + ' shown as the ' + cname(show) + falseNote(show !== t.char, 'really the ' + cname(t.char)))}>Show ${esc(p.name)} the character</button>`;
         }
         return out + todo('Then put them back to sleep.');
       }
@@ -746,13 +888,14 @@
       case 'fortuneteller': {
         const st = peek(id);
         const herring = g.players.filter((q) => E.hasMark(q, 'redherring'))[0];
-        let out = `<h2>Fortune Teller</h2>${actor(p)}${impairNote(p)}${todo('Wake ' + esc(p.name) + '. They point at two players.')}
+        let out = `<h2>Fortune Teller</h2>${actor(p)}${impairNote(p)}${shownBefore(p, id)}${todo('Wake ' + esc(p.name) + '. They point at two players.')}
           ${herring && p.char === 'fortuneteller' ? `<p class="note">Red herring: ${esc(herring.name)}.</p>` : ''}${picksGrid(id, { max: 2 })}`;
         if (st.sel.length === 2) {
           const info = E.fortuneInfo(g, st.sel);
           out += `<p class="note ${info.yes ? 'bad' : 'ok'}">True answer: <b>${info.yes ? 'YES' : 'NO'}</b>. ${lk(info.reasons.join(' ') || 'Neither is a Demon or the red herring.')} ${lk(info.notes.join(' '))}</p>
-            <div class="btns"><button class="btn ${info.yes ? 'primary' : ''}" data-act="card-yn" data-val="YES" data-title="Is one of them a Demon?">Nod: show YES</button>
-            <button class="btn ${info.yes ? '' : 'primary'}" data-act="card-yn" data-val="NO" data-title="Is one of them a Demon?">Shake: show NO</button></div>`;
+            ${E.impaired(g, p) ? `<p class="note warn">Their ability is not working. The false answer here is ${info.yes ? 'NO' : 'YES'}.</p>` : ''}
+            <div class="btns"><button class="btn ${info.yes ? 'primary' : ''}" data-act="card-yn" data-val="YES" data-title="Is one of them a Demon?" ${noteAttrs(id, p, 'Asked about ' + listAnd(st.sel.map((x) => P(x).name)) + ': YES' + falseNote(!info.yes, 'the true answer was no'))}>Nod: show YES</button>
+            <button class="btn ${info.yes ? '' : 'primary'}" data-act="card-yn" data-val="NO" data-title="Is one of them a Demon?" ${noteAttrs(id, p, 'Asked about ' + listAnd(st.sel.map((x) => P(x).name)) + ': NO' + falseNote(info.yes, 'the true answer was yes'))}>Shake: show NO</button></div>`;
         }
         return out + todo('Then put them back to sleep.');
       }
@@ -760,20 +903,22 @@
         const st = peek(id), ex = g.lastExecuted;
         if (!ex || !P(ex.pid)) return `<h2>Undertaker</h2>${actor(p)}<p class="note">No one died by execution today, so there is nothing to show. Go on to the next step.</p>`;
         const t = P(ex.pid), show = st.show || ex.char;
-        return `<h2>Undertaker</h2>${actor(p)}${impairNote(p)}${todo('Wake ' + esc(p.name) + ' and show them who died by execution today.')}
+        return `<h2>Undertaker</h2>${actor(p)}${impairNote(p)}${shownBefore(p, id)}${todo('Wake ' + esc(p.name) + ' and show them who died by execution today.')}
           <p class="note">${esc(t.name)} was executed. They were the ${cl(ex.char)}.${ex.char === 'recluse' ? ' The Recluse may register as a Minion or Demon.' : ''}</p>
           <label class="field" for="ut-show">Character to show${charSelect('ut-show', show, ALL_TEAMS, 'set-show:' + id)}</label>${whatLink(show)}
-          <button class="btn primary block" data-act="card-char" data-char="${esc(show)}" data-title="Executed today: the">Show ${esc(p.name)} the character</button>${todo('Then put them back to sleep.')}`;
+          ${falseBtn(id, p)}
+          <button class="btn primary block" data-act="card-char" data-char="${esc(show)}" data-title="Executed today: the" ${noteAttrs(id, p, t.name + ', executed, shown as the ' + cname(show) + falseNote(show !== ex.char, 'really the ' + cname(ex.char)))}>Show ${esc(p.name)} the character</button>${todo('Then put them back to sleep.')}`;
       }
       case 'dreamer': {
         const st = peek(id);
-        let out = `<h2>Dreamer</h2>${actor(p)}${impairNote(p)}${todo('Wake ' + esc(p.name) + '. They point at another player.')}${picksGrid(id, { max: 1, exclude: [p.id] })}`;
+        let out = `<h2>Dreamer</h2>${actor(p)}${impairNote(p)}${shownBefore(p, id)}${todo('Wake ' + esc(p.name) + '. They point at another player.')}${picksGrid(id, { max: 1, exclude: [p.id] })}`;
         if (st.sel.length && st.good && st.evil) {
           const t = P(st.sel[0]);
           out += `<p class="note">${esc(t.name)} is the ${cl(t.char)}. Show one good and one evil character; one of the two should be right.</p>
             <label class="field" for="dr-good">Good character${charSelect('dr-good', st.good, ['townsfolk', 'outsider'], 'set-field:' + id + ':good')}</label>${whatLink(st.good)}
             <label class="field" for="dr-evil">Evil character${charSelect('dr-evil', st.evil, ['minion', 'demon'], 'set-field:' + id + ':evil')}</label>${whatLink(st.evil)}
-            <button class="btn primary block" data-act="card-two" data-a="${esc(st.good)}" data-b="${esc(st.evil)}" data-title="${esc(t.name)} is one of these">Show ${esc(p.name)} both characters</button>`;
+            ${falseBtn(id, p)}
+            <button class="btn primary block" data-act="card-two" data-a="${esc(st.good)}" data-b="${esc(st.evil)}" data-title="${esc(t.name)} is one of these" ${noteAttrs(id, p, t.name + ' shown as the ' + cname(st.good) + ' or the ' + cname(st.evil) + falseNote(st.good !== t.char && st.evil !== t.char, 'really the ' + cname(t.char)))}>Show ${esc(p.name)} both characters</button>`;
         }
         return out + todo('Then put them back to sleep.');
       }
@@ -785,6 +930,7 @@
         if (st.sel.length === 2) {
           const info = E.seamstressInfo(g, st.sel);
           out += `<p class="note">True answer: <b>${info.same ? 'the same' : 'different'}</b> alignment. ${lk(info.notes.join(' '))}</p>
+            ${E.impaired(g, p) ? `<p class="note warn">Their ability is not working. The false answer here is ${info.same ? 'DIFFERENT' : 'SAME'}.</p>` : ''}
             <div class="btns"><button class="btn ${info.same ? 'primary' : ''}" data-act="seam" data-val="SAME">Nod: show SAME</button>
             <button class="btn ${info.same ? '' : 'primary'}" data-act="seam" data-val="DIFFERENT">Shake: show DIFFERENT</button></div>
             <p class="small muted">Showing an answer uses up the ability.</p>`;
@@ -795,6 +941,7 @@
         const names = night.deaths.map((x) => P(x).name);
         return `<h2>Dawn</h2>${say('The sun rises. Everyone, open your eyes.' + (names.length ? ' Last night, ' + esc(listAnd(names)) + ' died.' : ' No one died in the night.'))}
           ${toldBlock()}
+          ${missedHtml()}
           ${names.length ? todo('Do not say how they died or what they were. Dead players still talk, and each keeps one vote for the rest of the game.') : ''}
           ${first ? todo('Day one: give the town a few minutes to talk before you open nominations.') : ''}`;
       }
@@ -823,11 +970,14 @@
     const curIdx = order.indexOf(night.stepId);
     const shown = steps.filter((s) => s === night.stepId || night.done[s] || order.indexOf(s) > curIdx || s.indexOf('told-') !== 0);
     const next = E.nextStep(g), prev = E.prevStep(g);
-    return `<div class="steps">${shown.map((s) => `<button class="stp ${s === night.stepId ? 'on' : night.done[s] ? 'done' : ''}" data-act="night-goto" data-id="${esc(s)}">${night.done[s] && s !== night.stepId ? '✓ ' : ''}${esc(stepTitle(s))}</button>`).join('')}</div>
+    const off = (id) => { const a = stepActor(id); return !!a && E.impaired(g, a); };
+    const who = (id) => { const a = stepActor(id); return a ? `<span class="who3">${esc(a.name)}</span>` : ''; };
+    const nextActor = next ? stepActor(next) : null;
+    return `<div class="steps">${shown.map((s) => `<button class="stp ${s === night.stepId ? 'on' : night.done[s] ? 'done' : ''} ${off(s) ? 'off' : ''}" data-act="night-goto" data-id="${esc(s)}"${off(s) ? ' aria-label="' + esc(stepTitle(s)) + ', ability not working"' : ''}>${night.done[s] && s !== night.stepId ? '✓ ' : ''}${esc(stepTitle(s))}${who(s)}${off(s) ? '<span class="offdot" aria-hidden="true"></span>' : ''}</button>`).join('')}</div>
       <div class="card">${renderStep(night.stepId)}</div>
       <button class="btn sm ghost" data-act="ahead-open" data-n="${g.nightNum}">Look ahead: the whole night at a glance</button>
       <div class="foot">${prev ? '<button class="btn back" data-act="night-prev" aria-label="Previous step">‹ Back</button>' : ''}
-      ${night.stepId === 'dawn' ? `<button class="btn primary" data-act="start-day">Start Day ${g.nightNum}</button>` : `<button class="btn primary" data-act="night-next">Next: ${esc(stepTitle(next || 'dawn'))}</button>`}</div>`;
+      ${night.stepId === 'dawn' ? `<button class="btn primary" data-act="start-day">Start Day ${g.nightNum}</button>` : `<button class="btn primary" data-act="night-next">Next: ${esc(stepTitle(next || 'dawn'))}${nextActor ? ' (' + esc(nextActor.name) + ')' : ''}</button>`}</div>`;
   }
 
   // ---------- day ----------
@@ -895,7 +1045,8 @@
     return `<div class="banner ${g.winner}"><p class="eyebrow">Game over</p><h2>${g.winner === 'good' ? 'Good wins' : 'Evil wins'}</h2><p>${esc(g.winReason)}</p></div>
       <div class="card"><h3>Who was who</h3><div class="list">${g.players.map((p, i) => `<div class="li"><span class="seat">${i + 1}</span>${disc(p.char, 'sm')}<span class="grow stack" style="gap:1px">${playerLine(p)}</span><span class="small ${p.alive ? 'c-ok' : 'muted'}">${p.alive ? 'alive' : 'dead'}</span></div>`).join('')}</div></div>
       <button class="btn primary block" data-act="again">New game with these players</button>
-      <p class="small muted center">Ended it by mistake? Use undo at the top.</p>`;
+      <button class="btn block" data-act="summary-copy">Copy the result to share</button>
+      <p class="small muted center">Ended it by mistake? Use undo at the top. Finished games are kept under Menu, Past games.</p>`;
   }
 
   // ---------- script ----------
@@ -935,7 +1086,10 @@
     }).join('');
     const intro = editing ? balanceCard()
       : `<p class="small muted">These are the ${ids.length} characters this game is played with: ${g.sheetMode === 'full' ? 'the whole script' : 'everything in play, mixed with some that are not'}. It is the same list as the sheet for the TV, and nothing here is secret, so you can hand it to a player.</p>`;
-    return seg + tvBtn + intro + teams + '<p class="small muted">* Not on the first night.</p>';
+    const rulings = jinxesAmong(ids);
+    const jinxCard = rulings.length ? `<div class="card" id="jinxes"><div><h3>Special rulings</h3><p class="small muted">When both characters of a pair are in the same game, this replaces the usual reading of their abilities.</p></div>
+      <div>${rulings.map((j) => `<div class="char-row"><div class="grow"><span class="t1">${cl(j.a)} and ${cl(j.b)}</span><p>${esc(j.text)}</p></div></div>`).join('')}</div></div>` : '';
+    return seg + tvBtn + intro + teams + jinxCard + '<p class="small muted">* Not on the first night.</p>';
   }
   function balanceCard() {
     const st = S.setup, sids = E.scriptIds(st), by = E.scriptByTeam({ custom: st.custom }, sids);
@@ -1016,6 +1170,7 @@
       <p class="small">${esc(c.ability)}</p>
       ${p.char === 'drunk' ? `<p class="note warn">Thinks they are the ${cl(p.believes)}: ${esc(C(p.believes).ability)}</p>` : ''}
       ${nd ? '<p class="note bad">Poisoned by the No Dashii while it lives next to them.</p>' : ''}
+      ${(p.shown || []).length ? `<div class="stack"><span class="eyebrow">What you have shown them</span>${p.shown.map((e) => `<p class="small">Night ${e.n}, ${esc(cname(e.step))}: ${lk(e.text)}</p>`).join('')}</div>` : ''}
       <div class="stack"><span class="eyebrow">Reminders</span><div class="row wrap">${rem || '<span class="small muted">None</span>'}<button class="btn sm" data-act="rem-open" data-pid="${p.id}">+ Add</button></div></div>
       ${inGame ? `<div class="stack"><span class="eyebrow">Life and death</span><div class="btns">
         ${p.alive ? `<button class="btn danger" data-act="kill" data-pid="${p.id}">Dies</button>${day && !day.ended ? `<button class="btn danger" data-act="execute" data-pid="${p.id}">Is executed</button>` : ''}`
@@ -1128,11 +1283,37 @@
       ${n < E.demonFrom(g) && n > 1 ? '<p class="note warn">House rule: the Demon does not attack on this night.</p>' : ''}
       <div>${body}</div>`);
   }
+  function summaryText(h) {
+    return [(h.winner === 'good' ? 'Good wins' : 'Evil wins') + ' after ' + plural(h.nights, 'night') + '. ' + h.reason].concat(
+      h.players.map((p, i) => (i + 1) + '. ' + p.name + ': ' + p.char + (p.believes ? ' (thought they were the ' + p.believes + ')' : '') + (p.alive ? '' : ', dead'))).join('\n');
+  }
+  function gameRecord(g) {
+    return { at: Date.now(), id: g.id, winner: g.winner, reason: g.winReason, nights: g.nightNum, count: g.players.length,
+      players: g.players.map((p) => ({ name: p.name, char: cname(p.char), team: C(p.char).team, believes: p.char === 'drunk' && p.believes ? cname(p.believes) : '', alive: p.alive })) };
+  }
+  /* Keep a short record of a finished game. Ending the same game twice (after an undo) replaces its record. */
+  function remember(g) {
+    S.history = [gameRecord(g)].concat(S.history.filter((h) => h.id !== g.id)).slice(0, 30);
+  }
+  function sheetHistory() {
+    if (!S.history.length) return sheetWrap('Past games', '<p class="muted">No finished games yet. They appear here once you end one.</p>');
+    const good = S.history.filter((h) => h.winner === 'good').length;
+    return sheetWrap('Past games', `<p class="small muted">${plural(S.history.length, 'game')} kept on this device: good won ${good}, evil won ${S.history.length - good}.</p>
+      <div>${S.history.map((h, i) => `<details><summary><span class="grow">${new Date(h.at).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })} · ${h.count} players · <span class="c-${h.winner}">${h.winner === 'good' ? 'Good' : 'Evil'} won</span></span></summary>
+        <div class="stack"><p>${esc(h.reason)} ${plural(h.nights, 'night')}.</p>${h.players.map((p, k) => `<p>${k + 1}. ${esc(p.name)}: <span class="c-${p.team}">${esc(p.char)}</span>${p.believes ? ' (thought they were the ' + esc(p.believes) + ')' : ''}${p.alive ? '' : ', dead'}</p>`).join('')}
+        <button class="btn sm" data-act="history-copy" data-i="${i}">Copy this result</button></div></details>`).join('')}</div>
+      <button class="btn sm danger" data-act="history-clear-ask">Clear past games</button>`);
+  }
+  function copyText(text, done) {
+    try { navigator.clipboard.writeText(text).then(() => toast(done), () => { U.sheet = { type: 'copy', text: text }; renderSheet(); }); }
+    catch (e) { U.sheet = { type: 'copy', text: text }; renderSheet(); }
+  }
+  function rescued() { try { const r = localStorage.getItem(KEY + '.rescue'); return r ? JSON.parse(r) : null; } catch (e) { return null; } }
   function reportText() {
     let ua = '';
     try { ua = navigator.userAgent; } catch (e) { ua = ''; }
     return JSON.stringify({ app: 'Storyteller\'s Grimoire', version: VERSION, at: new Date().toISOString(), device: ua,
-      screen: window.innerWidth + 'x' + window.innerHeight, faults: errLog, lastSteps: recent.slice(-30), save: S });
+      screen: window.innerWidth + 'x' + window.innerHeight, faults: errLog, lastSteps: recent.slice(-30), save: S, setAside: rescued() });
   }
   function sheetMenu() {
     const g = G();
@@ -1144,7 +1325,9 @@
       ${!playing ? '' : g.night ? `<button class="btn block" data-act="ahead-open" data-n="${g.nightNum}">Look ahead at tonight</button>` : g.day ? `<button class="btn block" data-act="ahead-open" data-n="${g.nightNum + 1}">Look ahead at tonight</button>` : ''}
       ${playing ? '<button class="btn block" data-act="end-open">End the game and name the winner</button>' : ''}
       ${g ? '<button class="btn block danger" data-act="abandon-ask">Abandon this game and start over</button>' : ''}
+      <button class="btn block" data-act="history-open">Past games${S.history.length ? ' (' + S.history.length + ')' : ''}</button>
       <button class="btn block" data-act="backup-open">Back up or move this game</button>
+      <div class="stack"><span class="eyebrow">Text size</span><div class="seg" role="group" aria-label="Text size">${[['normal', 'Normal'], ['large', 'Large'], ['larger', 'Larger']].map((t) => `<button class="${S.ui.text === t[0] ? 'on' : ''}" data-act="text-size" data-v="${t[0]}" aria-pressed="${S.ui.text === t[0]}">${t[1]}</button>`).join('')}</div></div>
       <button class="btn block" data-act="report-open">Report a problem${errLog.length ? ' (' + errLog.length + ' logged)' : ''}</button>
       <claude-share></claude-share></div>
       <p class="small muted">Version ${VERSION}. Your game is saved on this device as you go, and the screen stays awake during a game where the phone allows it. Unofficial helper for running Blood on the Clocktower in person; not affiliated with The Pandemonium Institute.</p>`);
@@ -1171,11 +1354,27 @@
   // ---------- adding characters: search online, paste a script, or write your own ----------
   const builtIn = (id) => D.CHARACTERS.filter((c) => c.id === id)[0] || null;
   const added = (id) => S.setup.custom.filter((c) => c.id === id)[0] || null;
+  /* Pair rulings that apply to the script being set up, taken from the online list while it is loaded. */
+  function syncJinxes() {
+    const cat = U.cat.data;
+    const have = (id) => !!builtIn(id) || !!added(id);
+    if (cat && cat.jinxes) {
+      const scriptId = (n) => (builtIn(n) ? n : added('x_' + n) ? 'x_' + n : null);
+      S.setup.jinxes = cat.jinxes.map((j) => ({ a: scriptId(j.a), b: scriptId(j.b), text: j.text })).filter((j) => j.a && j.b);
+    } else {
+      S.setup.jinxes = (S.setup.jinxes || []).filter((j) => have(j.a) && have(j.b));
+    }
+  }
+  /* The rulings that matter for a set of characters. */
+  function jinxesAmong(ids) {
+    const all = G() ? (G().jinxes || []) : (S.setup.jinxes || []);
+    return all.filter((j) => ids.indexOf(j.a) >= 0 && ids.indexOf(j.b) >= 0);
+  }
   function ensureCatalog() {
     const cat = U.cat;
     if (cat.state === 'ready' || cat.state === 'loading') return;
     cat.state = 'loading'; cat.msg = '';
-    CAT.load().then((data) => { cat.data = data; cat.state = 'ready'; }, (err) => {
+    CAT.load().then((data) => { cat.data = data; cat.state = 'ready'; const was = JSON.stringify(S.setup.jinxes || []); syncJinxes(); if (JSON.stringify(S.setup.jinxes) !== was) saveLocal(); }, (err) => {
       cat.state = 'error';
       cat.msg = window.claude ? 'The online lookup cannot run inside Claude, which blocks pages from reaching other sites. Open the app at its own web address to search, or write the character yourself here.'
         : 'Could not reach the character list. Check your connection and try again, or write the character yourself.';
@@ -1234,7 +1433,7 @@
   function renderSheet() {
     const layer = $('#sheet-layer');
     // A sheet about the game cannot outlive the game.
-    if (U.sheet && !G() && ['menu', 'custom', 'addchar', 'confirm', 'backup', 'report', 'msg'].indexOf(U.sheet.type) < 0) { U.sheet = null; U.nom = null; }
+    if (U.sheet && !G() && ['menu', 'custom', 'addchar', 'confirm', 'backup', 'report', 'msg', 'history', 'copy', 'names'].indexOf(U.sheet.type) < 0) { U.sheet = null; U.nom = null; }
     if (U.sheet && G() && (U.sheet.type === 'addchar' || U.sheet.type === 'custom')) U.sheet = null; // the script is locked during a game
     const sh = U.sheet;
     if (!sh) { layer.innerHTML = ''; lastSheet = ''; return; }
@@ -1255,6 +1454,10 @@
     else if (sh.type === 'slayer') html = sheetSlayer(sh);
     else if (sh.type === 'menu') html = sheetMenu();
     else if (sh.type === 'ahead') html = sheetAhead(sh);
+    else if (sh.type === 'history') html = sheetHistory();
+    else if (sh.type === 'copy') html = sheetWrap('Copy this text', `<p class="small muted">Select it all and copy.</p><textarea id="copy-out" readonly aria-label="Text to copy">${esc(sh.text)}</textarea>`);
+    else if (sh.type === 'names') html = sheetWrap('Who is playing?', `<label class="field" for="names-in">One name per line, or separated by commas, in seating order clockwise<textarea id="names-in" autocapitalize="words" autocomplete="off" placeholder="Ada, Bram, Cleo…">${esc(S.setup.names.slice(0, S.setup.count).filter(Boolean).join('\n'))}</textarea></label>
+        <p class="small muted">The number of players is set from the list. A game seats ${D.MIN_PLAYERS} to ${D.MAX_PLAYERS}.</p><button class="btn primary block" data-act="names-set">Seat these players</button>`);
     else if (sh.type === 'report') html = sheetWrap('Report a problem', `<p class="small muted">${errLog.length ? 'The app logged ' + plural(errLog.length, 'fault') + '. ' : 'No faults have been logged. If something looked wrong anyway, this still helps. '}Copy this report and paste it to whoever looks after the app, with a line about what you saw. It includes the current game, secrets and all.</p>
         <textarea id="report-out" readonly aria-label="Problem report">${esc(reportText())}</textarea>
         <div class="btns"><button class="btn primary" data-act="report-copy">Copy the report</button>${errLog.length ? '<button class="btn" data-act="report-clear">Clear the fault log</button>' : ''}</div>`);
@@ -1359,6 +1562,7 @@
     layer.innerHTML = `<div class="info" role="dialog" aria-modal="true" aria-label="${esc(c.name)}">${disc(id, 'lg')}<h2>${esc(c.name)}</h2>
       <div class="row wrap" style="justify-content:center">${teamPill(c.team)}<span class="pill c-${align}">${align}</span></div>
       <p class="abil">${esc(c.ability)}</p><p class="small muted">${wakeText(c)}</p>
+      ${jinxesAmong(listIds()).filter((j) => j.a === id || j.b === id).map((j) => `<p class="note" style="text-align:left">With the ${esc(cname(j.a === id ? j.b : j.a))}: ${esc(j.text)}</p>`).join('')}
       <button class="btn block" data-act="info-close">Close</button></div>`;
   }
 
@@ -1404,8 +1608,8 @@
     'cat-team'(d) { U.cat.team = d.t; renderSheet(); },
     'cat-retry'() { U.cat.state = 'idle'; CAT.reset(); renderSheet(); ensureCatalog(); },
     'cat-exact'() { U.cat.exact = !U.cat.exact; const keep = document.getElementById('script-in').value; renderSheet(); document.getElementById('script-in').value = keep; },
-    'cat-add'(d) { const name = addFromCatalog(d.id); if (name) { save(); render(); toast(name + ' added to your script.'); } },
-    'cat-remove'(d) { S.setup.custom = S.setup.custom.filter((x) => x.id !== d.id); delete S.setup.script[d.id]; save(); render(); },
+    'cat-add'(d) { const name = addFromCatalog(d.id); if (name) { syncJinxes(); save(); render(); toast(name + ' added to your script.'); } },
+    'cat-remove'(d) { S.setup.custom = S.setup.custom.filter((x) => x.id !== d.id); delete S.setup.script[d.id]; syncJinxes(); save(); render(); },
     'cat-on'(d) { S.setup.script[d.id] = true; save(); render(); },
     'script-import'() {
       const cat = U.cat, text = document.getElementById('script-in').value.trim();
@@ -1423,6 +1627,7 @@
           if (name) { wanted.push('x_' + id); addedNames.push(name); } else if (added('x_' + id)) { S.setup.script['x_' + id] = true; wanted.push('x_' + id); onNames.push(added('x_' + id).name); } else missing.push(id);
         });
         if (cat.exact && wanted.length) E.scriptIds(S.setup).forEach((id) => { if (wanted.indexOf(id) < 0) S.setup.script[id] = false; });
+        syncJinxes();
         cat.reportBad = missing.length > 0;
         cat.report = (parsed.name ? '"' + parsed.name + '": ' : '') + [addedNames.length ? 'added ' + listAnd(addedNames) : '', onNames.length ? 'switched on ' + listAnd(onNames) : '',
           missing.length ? 'could not find ' + listAnd(missing) + (cat.state === 'error' ? ' (the online list could not be reached)' : ' (Travellers and Fabled are not supported)') : ''].filter(Boolean).join('; ') + '.';
@@ -1452,11 +1657,14 @@
     'custom-del'() {
       const id = U.sheet.char.id;
       S.setup.custom = S.setup.custom.filter((x) => x.id !== id); delete S.setup.script[id];
+      syncJinxes();
       U.sheet = null; save(); render();
     },
     deal() {
       const g = E.newGame(S.setup, rng);
       if (g.error) { toast(g.error); return; }
+      const seen = g.players.map((p) => p.name).filter((n) => !/^Player \d+$/.test(n));
+      S.known = seen.concat(S.known.filter((n) => seen.indexOf(n) < 0)).slice(0, 80);
       pushUndo(); S.game = g; S.ui.tab = 'deal'; save(); render(); $('#main').scrollTop = 0;
     },
 
@@ -1515,7 +1723,7 @@
     'night-next'() { mutate(() => { const n = G().night; n.done[n.stepId] = true; n.stepId = E.nextStep(G()) || 'dawn'; }); $('#main').scrollTop = 0; },
     'night-prev'() { mutate(() => { const prev = E.prevStep(G()); if (prev) G().night.stepId = prev; }); $('#main').scrollTop = 0; },
     'night-goto'(d) { mutate(() => { G().night.stepId = d.id; }); $('#main').scrollTop = 0; },
-    'start-day'() { commit(() => { const g = G(); g.night.done.dawn = true; E.startDay(g); }); U.timer = talkTimer(); render(); $('#main').scrollTop = 0; },
+    'start-day'() { commit(() => { const g = G(); g.night.done.dawn = true; E.startDay(g); }); U.timer = talkTimer(); keepTimer(); render(); $('#main').scrollTop = 0; },
     'start-night'() { U.timer.end = null; commit(() => E.startNight(G())); $('#main').scrollTop = 0; },
     pick(d) {
       mutate(() => {
@@ -1539,7 +1747,8 @@
         const g = G(), st = pk(d.step), t = P(st.sel[0]), a = stepActor(d.step);
         if (!t) return;
         E.addMark(g, t, { kind: d.kind, src: d.step, by: a ? a.id : null, text: d.kind === 'custom' ? cname(d.step) + ': ' + d.text : d.text, exp: d.kind === 'protected' ? 'dawn' : null });
-        st.text = t.name + ' is marked "' + d.text + '"' + (a ? ' by ' + a.name + ' (' + cname(d.step) + ')' : '') + '.';
+        const plain = { poisoned: 'as poisoned', drunk: 'as drunk, so their ability stops working', protected: 'as safe from the Demon tonight' }[d.kind];
+        st.text = t.name + ' is marked ' + (plain || '"' + d.text + '"') + (a ? ' by ' + a.name + ' (' + cname(d.step) + ')' : '') + '.';
         E.log(g, st.text);
       });
     },
@@ -1567,22 +1776,47 @@
       });
     },
     num(d) { mutate(() => { const st = pk(d.step), cur = st.val === undefined ? Number(d.truth) : st.val; st.val = Math.max(0, Math.min(Number(d.max), cur + Number(d.d))); }); },
-    'card-num'(d) { showCard({ title: d.title, big: d.val }); },
-    'card-yn'(d) { showCard({ title: d.title, big: d.val }); },
-    'card-char'(d) { showCard({ title: d.title, tokens: [d.char] }); },
-    'card-two'(d) { showCard({ title: d.title, tokens: [d.a, d.b] }); },
-    'card-demon'() { const g = G(); showCard({ title: 'This is the Demon', names: g.players.filter((p) => E.teamOf(g, p.char) === 'demon').map((p) => p.name) }); },
-    'card-minions'() { const g = G(), ms = g.players.filter((p) => E.teamOf(g, p.char) === 'minion').map((p) => p.name); showCard({ title: ms.length === 1 ? 'This is your Minion' : 'These are your Minions', names: ms.length ? ms : ['No Minions'] }); },
-    'card-bluffs'() { showCard({ title: 'These characters are not in play', tokens: G().bluffs }); },
+    'card-num'(d) { noteCard(d); showCard({ title: d.title, big: d.val }); },
+    'card-yn'(d) { noteCard(d); showCard({ title: d.title, big: d.val }); },
+    'card-char'(d) { noteCard(d); showCard({ title: d.title, tokens: [d.char] }); },
+    'card-two'(d) { noteCard(d); showCard({ title: d.title, tokens: [d.a, d.b] }); },
+    'num-set'(d) { mutate(() => { pk(d.step).val = Number(d.v); }); },
+    'show-false'(d) {
+      mutate(() => {
+        const g = G(), st = pk(d.step), list = E.gameList(g), inPlay = g.players.map((q) => q.char);
+        const pickFrom = (ids, not) => { const pool = ids.filter((id) => id !== not); const quiet = pool.filter((id) => inPlay.indexOf(id) < 0); return E.pick(quiet.length ? quiet : pool, rng); };
+        const teamIds = (teams) => list.filter((id) => teams.indexOf(C(id).team) >= 0);
+        if (d.step === 'dreamer') {
+          const t = P(st.sel[0]); if (!t) return;
+          st.good = pickFrom(teamIds(['townsfolk', 'outsider']), t.char) || st.good; st.evil = pickFrom(teamIds(['minion', 'demon']), t.char) || st.evil;
+        } else {
+          const truth = d.step === 'undertaker' ? (g.lastExecuted ? g.lastExecuted.char : null) : (st.sel[0] ? P(st.sel[0]).char : null);
+          if (!truth) return;
+          const same = teamIds([C(truth).team]);
+          st.show = pickFrom(same.length > 1 ? same : list, truth) || truth;
+        }
+      });
+    },
+    'card-demon'() { markShown('minioninfo'); const g = G(); showCard({ title: 'This is the Demon', names: g.players.filter((p) => E.teamOf(g, p.char) === 'demon').map((p) => p.name) }); },
+    'card-minions'() { markShown('demoninfo'); const g = G(), ms = g.players.filter((p) => E.teamOf(g, p.char) === 'minion').map((p) => p.name); showCard({ title: ms.length === 1 ? 'This is your Minion' : 'These are your Minions', names: ms.length ? ms : ['No Minions'] }); },
+    'card-bluffs'() { markShown('demoninfo'); showCard({ title: 'These characters are not in play', tokens: G().bluffs }); },
     'card-youare'(d) { const p = P(d.pid), id = E.actsAs(p), al = p.char === 'drunk' ? 'good' : p.align; showCard({ title: 'You are the', tokens: [id], text: C(id).ability + ' You are ' + al + '.' }); },
     seam(d) {
-      commit(() => { const g = G(), p = stepActor('seamstress'); if (p) { p.used.seamstress = true; E.log(g, p.name + ' uses the Seamstress ability and is shown "' + d.val.toLowerCase() + '".'); } const n = g.night; n.done.seamstress = true; });
+      commit(() => {
+        const g = G(), p = stepActor('seamstress'), n = g.night, sel = pk('seamstress').sel;
+        if (p) {
+          p.used.seamstress = true;
+          const truth = sel.length === 2 ? E.seamstressInfo(g, sel).same : null, said = d.val === 'SAME';
+          E.noteShown(g, p.id, 'seamstress', 'Asked about ' + listAnd(sel.map((x) => P(x).name)) + ': ' + d.val + falseNote(truth !== null && truth !== said, 'they are really ' + (truth ? 'the same' : 'different')));
+        }
+        n.done.seamstress = true;
+      });
       showCard({ title: 'Are they the same alignment?', names: [d.val] });
     },
 
     // day
-    'timer-toggle'() { const t = U.timer; if (t.end) { t.left = timerLeft(); t.end = null; } else { if (t.left <= 0) t.left = t.dur; t.end = Date.now() + t.left * 1000; t.rang = false; } render(); },
-    'timer-set'(d) { const s = Number(d.s); U.timer = { dur: s, left: s, end: Date.now() + s * 1000, rang: false }; render(); },
+    'timer-toggle'() { const t = U.timer; if (t.end) { t.left = timerLeft(); t.end = null; } else { if (t.left <= 0) t.left = t.dur; t.end = Date.now() + t.left * 1000; t.rang = false; } keepTimer(); render(); },
+    'timer-set'(d) { const s = Number(d.s); U.timer = { dur: s, left: s, end: Date.now() + s * 1000, rang: false }; keepTimer(); render(); },
     'nom-open'() { U.nom = { step: 'by' }; U.sheet = { type: 'nom' }; renderSheet(); },
     'nom-restart'() { U.nom = { step: 'by' }; renderSheet(); },
     'nom-by'(d) { U.nom.by = d.pid; U.nom.step = 'on'; renderSheet(); },
@@ -1621,10 +1855,28 @@
     'artist-used'(d) { commit(() => { const p = P(d.pid); p.used.artist = true; E.log(G(), p.name + ' asks their Artist question.'); }); },
 
     // endings and menu
-    'win-yes'() { commit(() => { const g = G(), w = g.pendingWin; E.confirmWin(g, w.team, w.reason); S.ui.tab = 'phase'; U.sheet = null; }); $('#main').scrollTop = 0; },
+    'win-yes'() { commit(() => { const g = G(), w = g.pendingWin; E.confirmWin(g, w.team, w.reason); remember(g); S.ui.tab = 'phase'; U.sheet = null; }); $('#main').scrollTop = 0; },
     'win-no'() { commit(() => { G().pendingWin = null; }); },
     'end-open'() { U.sheet = { type: 'end' }; renderSheet(); },
-    'end-set'(d) { commit(() => { E.confirmWin(G(), d.team, 'Called by the Storyteller.'); S.ui.tab = 'phase'; U.sheet = null; }); },
+    'end-set'(d) { commit(() => { E.confirmWin(G(), d.team, 'Called by the Storyteller.'); remember(G()); S.ui.tab = 'phase'; U.sheet = null; }); },
+    'summary-copy'() { copyText('Storyteller\'s Grimoire\n' + summaryText(gameRecord(G())), 'Result copied.'); },
+    'history-open'() { U.sheet = { type: 'history' }; renderSheet(); },
+    'history-copy'(d) { const h = S.history[Number(d.i)]; if (h) copyText('Storyteller\'s Grimoire\n' + summaryText(h), 'Result copied.'); },
+    'history-clear-ask'() { U.sheet = { type: 'confirm', title: 'Clear past games?', text: 'This removes the record of every finished game from this device. It cannot be undone.', yes: 'Clear them', danger: true, act: 'history-clear' }; renderSheet(); },
+    'history-clear'() { S.history = []; U.sheet = null; save(); render(); toast('Past games cleared.'); },
+    'text-size'(d) { S.ui.text = d.v; saveLocal(); render(); },
+    'tip-seen'() { S.ui.tipSeen = true; saveLocal(); render(); },
+    'names-open'() { U.sheet = { type: 'names' }; renderSheet(); },
+    'names-set'() {
+      const raw = document.getElementById('names-in').value;
+      const names = raw.split(/[\n,;]+/).map((n) => n.trim().slice(0, 20)).filter(Boolean);
+      if (names.length < D.MIN_PLAYERS) { toast('That is ' + plural(names.length, 'name') + '. A game needs at least ' + D.MIN_PLAYERS + '.'); return; }
+      const used = names.slice(0, D.MAX_PLAYERS);
+      S.setup.count = used.length;
+      S.setup.names = used.concat(S.setup.names.filter((n) => used.indexOf(n) < 0)).slice(0, D.MAX_PLAYERS);
+      U.sheet = null; save(); render();
+      toast(names.length > D.MAX_PLAYERS ? 'Used the first ' + D.MAX_PLAYERS + ' names. That is the most a game can seat.' : plural(used.length, 'player') + ' seated in that order.');
+    },
     again() { commit(() => { S.game = null; S.ui.tab = 'setup'; }); $('#main').scrollTop = 0; },
     'abandon-ask'() { U.sheet = { type: 'confirm', title: 'Abandon this game?', text: 'The current game is cleared and you go back to setup. Player names are kept. You can undo this straight afterwards.', yes: 'Abandon the game', danger: true, act: 'abandon' }; renderSheet(); },
     abandon() { commit(() => { S.game = null; S.ui.tab = 'setup'; U.sheet = null; }); },
@@ -1654,6 +1906,12 @@
     'remote-load'() { pushUndo(); S = normalize(U.remote); U.remote = null; cloud.hold = false; saveLocal(); render(); toast('Loaded.'); },
     'remote-skip'() { U.remote = null; cloud.hold = false; scheduleCloud(); render(); }
   };
+  function markShown(step) { const g = G(); if (g && g.night && g.night.stepId === step && !peek(step).shown) mutate(() => { pk(step).shown = true; }); }
+  /* Record what a card told a player, at the moment it is shown. */
+  function noteCard(d) {
+    if (!d.step || !d.pid || !d.note || !G() || !G().night) return;
+    mutate(() => { E.noteShown(G(), d.pid, d.step, d.note); pk(d.step).shown = true; });
+  }
   function blankChar() { return { id: 'x_' + E.uid(''), name: '', team: 'townsfolk', icon: '', ability: '', first: false, other: false, when: 'late', outsiderMod: 0, reminders: [] }; }
   function advanceTrigger() {
     const nm = U.nom;
@@ -1742,6 +2000,16 @@
       if (next) next.focus(); else ev.target.blur();
     }
   });
+  window.addEventListener('storage', guard('storage', (ev) => {
+    if (ev.key !== KEY || !ev.newValue || !S) return;
+    const other = JSON.parse(ev.newValue);
+    if (!other || other.v !== 1 || (other.savedAt || 0) <= (S.savedAt || 0)) return;
+    S = normalize(other);
+    undoStack = readUndo();
+    U.sheet = null; U.nom = null; U.card = null; U.info = null; U.tv = null;
+    softRender(); renderInfo(); renderTv();
+    toast('Updated from the app open in another tab.');
+  }));
   let resizeTimer = null;
   window.addEventListener('resize', () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(() => { if (S && currentTab() === 'town') softRender(); }, 150); });
   setInterval(tickTimer, 500);
@@ -1755,7 +2023,13 @@
     let chosen = local;
     if (hotData && hotData.v === 1 && (!local || (hotData.savedAt || 0) > (local.savedAt || 0))) chosen = hotData;
     S = normalize(chosen);
-    try { U.timer = talkTimer(); } catch (e) { noteError('start', e); }
+    try {
+      // A game that could not be opened is set aside, not thrown away, so it can still be sent in a report.
+      if (isObj(chosen) && chosen.game && !S.game) { localStorage.setItem(KEY + '.rescue', JSON.stringify(chosen).slice(0, 400000)); noteError('load', new Error('A saved game could not be opened and was set aside.')); setTimeout(() => toast('The saved game could not be opened, so the app started fresh. Menu, Report a problem, has the details.'), 300); }
+    } catch (e) { /* optional */ }
+    // Loading tidies the save; write the tidied copy back so what is stored always matches what is on screen.
+    if (hadLocal) saveLocal();
+    try { restoreTimer(); } catch (e) { noteError('start', e); }
     // Ask the browser not to clear saved names and games when it tidies up storage.
     try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {}); } catch (e) { /* optional */ }
     safeRender();

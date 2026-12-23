@@ -677,4 +677,30 @@ test('added characters: lookup conversion, night order from a published sheet, s
   assert.throws(() => CAT.parseScript('{"not":"a list"}')); assert.throws(() => CAT.parseScript('nonsense'));
 });
 
+test('what players were shown, and the dawn check for undone steps', () => {
+  const g = mk(['empath', 'imp', 'oracle', 'undertaker', 'poisoner', 'ravenkeeper', 'nun', 'seamstress']);
+  const em = byChar(g, 'empath');
+  assert.strictEqual(E.noteShown(g, em.id, 'empath', 'Evil neighbours: 1'), true);
+  assert.strictEqual(E.noteShown(g, em.id, 'empath', 'Evil neighbours: 1'), false); // same again: nothing new
+  assert.strictEqual(E.noteShown(g, em.id, 'empath', 'Evil neighbours: 0'), true);  // changed: replaces
+  assert.deepStrictEqual(em.shown, [{ n: 1, step: 'empath', text: 'Evil neighbours: 0' }]);
+  assert.strictEqual(E.noteShown(g, 'nobody', 'empath', 'x'), false);
+  assert.deepStrictEqual(E.missedSteps(g).map(m => m.id), ['minioninfo', 'demoninfo', 'poisoner', 'empath', 'seamstress']);
+  g.night.done.minioninfo = true; g.night.picks.demoninfo = { sel: [], shown: true };
+  E.applyChoice(g, 'poisoner', byChar(g, 'poisoner').id, em.id); g.night.picks.poisoner = { sel: [em.id], done: true };
+  g.night.picks.empath = { sel: [], shown: true }; g.night.done.seamstress = true;
+  assert.deepStrictEqual(E.missedSteps(g), []);
+  E.startDay(g); E.noExecution(g); E.startNight(g);
+  E.noteShown(g, em.id, 'empath', 'Evil neighbours: 2');
+  assert.deepStrictEqual(em.shown.map(e => e.n), [1, 2]);
+  assert.deepStrictEqual(E.missedSteps(g).map(m => m.id + ':' + m.why), ['poisoner:no choice recorded', 'nun:no choice recorded', 'imp:no choice recorded', 'empath:not visited', 'oracle:not visited', 'seamstress:not visited']);
+  // a Witch with three alive has nothing to choose, so she is not flagged
+  const w = mk(['empath', 'imp', 'witch', 'saint', 'slayer']);
+  byChar(w, 'saint').alive = false; byChar(w, 'slayer').alive = false;
+  assert(!E.missedSteps(w).some(m => m.id === 'witch'));
+  const CAT = require('../catalog.js'), mock = require('./mock-catalog.js');
+  assert.deepStrictEqual(CAT.shapeJinxes(mock.jinxes).map(j => j.a + '+' + j.b), ['lamplighter+marshking', 'lamplighter+imp', 'marshking+wanderer']);
+  assert.deepStrictEqual(CAT.shapeJinxes(null), []); assert.deepStrictEqual(CAT.shapeJinxes([{ id: 'a' }, 'x', { id: 'b', jinx: [{ id: 'b', reason: 'self' }, { id: 'c' }] }]), []);
+});
+
 console.log(passed + ' engine tests passed');

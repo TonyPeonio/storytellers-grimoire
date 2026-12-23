@@ -48,6 +48,18 @@
       return res.json();
     }).then(function (j) { clearTimeout(timer); return j; }, function (e) { clearTimeout(timer); throw e; });
   }
+  /* Special rulings for pairs of characters, as { a, b, text } with plain ids. */
+  function shapeJinxes(raw) {
+    var out = [], seen = {};
+    (Array.isArray(raw) ? raw : []).forEach(function (e) {
+      var a = e && normId(e.id);
+      (e && Array.isArray(e.jinx) ? e.jinx : []).forEach(function (j) {
+        var b = j && normId(j.id), text = j && clean(j.reason, 500), key = [a, b].sort().join('+');
+        if (a && b && a !== b && text && !seen[key]) { seen[key] = true; out.push({ a: a, b: b, text: text }); }
+      });
+    });
+    return out;
+  }
   function shape(roles, sheet, source) {
     if (!Array.isArray(roles)) throw new Error('unexpected data');
     var list = roles.filter(function (r) { return r && typeof r.id === 'string' && typeof r.name === 'string' && TEAMS.indexOf(r.team) >= 0; });
@@ -62,8 +74,9 @@
     var attempt = function (i, lastErr) {
       if (i >= SOURCES.length) return Promise.reject(lastErr || new Error('unreachable'));
       var base = SOURCES[i];
-      return Promise.all([getJson(base + 'roles.json', 12000), getJson(base + 'nightsheet.json', 12000).catch(function () { return null; })])
-        .then(function (both) { cached = shape(both[0], both[1], base); return cached; })
+      return Promise.all([getJson(base + 'roles.json', 12000), getJson(base + 'nightsheet.json', 12000).catch(function () { return null; }),
+        getJson(base + 'jinxes.json', 12000).catch(function () { return null; })])
+        .then(function (all) { cached = shape(all[0], all[1], base); cached.jinxes = shapeJinxes(all[2]); return cached; })
         .catch(function (e) { return attempt(i + 1, e); });
     };
     return attempt(0, null);
@@ -126,7 +139,7 @@
     return hits.sort(function (a, b) { return rank(a) - rank(b) || a.name.localeCompare(b.name); });
   }
 
-  var API = { SOURCES: SOURCES, POLICY: POLICY, TEAMS: TEAMS, load: load, shape: shape, toCharacter: toCharacter, fromHomebrew: fromHomebrew,
+  var API = { SOURCES: SOURCES, POLICY: POLICY, TEAMS: TEAMS, load: load, shape: shape, shapeJinxes: shapeJinxes, toCharacter: toCharacter, fromHomebrew: fromHomebrew,
     parseScript: parseScript, parseSetup: parseSetup, guessIcon: guessIcon, normId: normId, search: search, anchor: anchor, clean: clean,
     reset: function () { cached = null; } };
   if (typeof module !== 'undefined' && module.exports) module.exports = API;

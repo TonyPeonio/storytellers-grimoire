@@ -155,6 +155,7 @@
     if (bag.error) return { error: bag.error };
     var game = {
       id: uid('g'), createdAt: Date.now(), count: setup.count, scriptIds: ids, style: cleanStyle(setup.style), rules: rules,
+      jinxes: (setup.jinxes || []).filter(function (j) { return ids.indexOf(j.a) >= 0 && ids.indexOf(j.b) >= 0; }),
       custom: JSON.parse(JSON.stringify(setup.custom || [])),
       players: [], bluffs: [], phase: 'review', nightNum: 0, dayNum: 0, night: null, day: null,
       lastExecuted: null, lastNightDeaths: [], flags: { fangJumped: false, nunSpent: false, sabUsed: false },
@@ -415,6 +416,36 @@
   function log(game, text) {
     game.log.push({ when: when(game), text: text });
     if (game.log.length > 400) game.log.splice(0, game.log.length - 400);
+  }
+
+  /* Keep a record of what a player was shown, so the Storyteller can stay consistent from night to night.
+     Showing the same step again on the same night replaces the earlier entry. */
+  function noteShown(game, pid, step, text) {
+    var p = P(game, pid);
+    if (!p || !text) return false;
+    if (!Array.isArray(p.shown)) p.shown = [];
+    var n = game.nightNum, at = -1;
+    p.shown.forEach(function (e, i) { if (e.n === n && e.step === step) at = i; });
+    if (at >= 0 && p.shown[at].text === text) return false;
+    var entry = { n: n, step: step, text: text };
+    if (at >= 0) p.shown[at] = entry; else p.shown.push(entry);
+    if (p.shown.length > 60) p.shown.shift();
+    log(game, (at >= 0 ? 'Changed what ' + p.name + ' was shown' : 'Shown to ' + p.name) + ' (' + chName(game, step) + '): ' + text);
+    return true;
+  }
+  /* Tonight's steps that still look undone: a choice nobody recorded, or a step never visited. */
+  function missedSteps(game) {
+    var night = game.night, out = [];
+    if (!night) return out;
+    var choosers = ['poisoner', 'nun', 'witch', 'imp', 'fanggu', 'nodashii'];
+    nightSteps(game).forEach(function (id) {
+      if (['dusk', 'dawn', 'told-pre', 'told-post'].indexOf(id) >= 0) return;
+      var st = night.picks[id] || {};
+      if (id === 'witch' && alive(game).length <= 3) return;
+      if (choosers.indexOf(id) >= 0) { if (!st.done) out.push({ id: id, why: 'no choice recorded' }); }
+      else if (!(night.done[id] || st.shown || st.text)) out.push({ id: id, why: 'not visited' });
+    });
+    return out;
   }
 
   // ---------- phases ----------
@@ -789,7 +820,7 @@
     ch: ch, chName: chName, teamOf: teamOf, alignOfChar: alignOfChar, scriptByTeam: scriptByTeam,
     weightedSample: weightedSample, cleanStyle: cleanStyle, styleWeight: styleWeight, estimate: estimate,
     cleanSmall: cleanSmall, rulesFor: rulesFor, evilMeets: evilMeets, demonFrom: demonFrom, houseRules: houseRules,
-    sheetMust: sheetMust, rollSheetDecoys: rollSheetDecoys, sheetIds: sheetIds, gameList: gameList, freezeList: freezeList, prunePicks: prunePicks,
+    sheetMust: sheetMust, rollSheetDecoys: rollSheetDecoys, sheetIds: sheetIds, gameList: gameList, freezeList: freezeList, prunePicks: prunePicks, noteShown: noteShown, missedSteps: missedSteps,
     nightOrderFor: nightOrderFor, appliesOn: appliesOn, stepActors: stepActors, previewNight: previewNight,
     defaultSetup: defaultSetup, scriptIds: scriptIds, rollBag: rollBag, newGame: newGame, rerollAll: rerollAll,
     reshuffleSeats: reshuffleSeats, tidySetup: tidySetup, setChar: setChar, expectedCounts: expectedCounts,

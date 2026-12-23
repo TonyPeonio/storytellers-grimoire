@@ -21,6 +21,8 @@ function rngFrom(seed) { let a = seed >>> 0; return () => { a |= 0; a = (a + 0x6
     page.on('console', (m) => { if (m.type() === 'error') pageErrors.push('console: ' + m.text()); });
     await page.goto('file://' + path.resolve(__dirname, '../index.html'));
     await page.waitForFunction(() => window.__grimoire && window.__grimoire.S);
+    // every third run uses the largest text size
+    if (run % 3 === 2) await page.evaluate(() => { window.__grimoire.S.ui.text = 'larger'; window.__grimoire.render(); });
     const trail = [];
     for (let step = 0; step < STEPS; step++) {
       const r = [rnd(), rnd(), rnd(), rnd()];
@@ -59,6 +61,12 @@ function rngFrom(seed) { let a = seed >>> 0; return () => { a |= 0; a = (a + 0x6
         }
         if (document.documentElement.scrollWidth > window.innerWidth + 1) out.bad.push('page scrolls sideways: ' + document.documentElement.scrollWidth + ' > ' + window.innerWidth);
         if (document.querySelector('button button')) out.bad.push('nested buttons');
+        { const seen = {}; for (const el of document.querySelectorAll('[id]')) { if (seen[el.id]) { out.bad.push('two elements share the id ' + el.id); break; } seen[el.id] = 1; } }
+        for (const el of layer.querySelectorAll('button, input, select, textarea')) {
+          if (!el.getClientRects().length) continue;
+          const named = (el.textContent || '').trim() || el.getAttribute('aria-label') || (el.id && document.querySelector('label[for="' + el.id + '"]')) || el.closest('label');
+          if (!named) { out.bad.push('control with no name: <' + el.tagName.toLowerCase() + ' id="' + el.id + '" class="' + el.className + '" data-act="' + (el.dataset.act || '') + '">'); break; }
+        }
         // nothing a person needs to tap or read may hang off the side of the screen
         for (const el of layer.querySelectorAll('button, input, select, textarea, h2, h3, .card, .sheet, .info')) {
           const r = el.getBoundingClientRect();
