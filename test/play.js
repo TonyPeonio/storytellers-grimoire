@@ -12,7 +12,7 @@ function rngFrom(seed) { let a = seed >>> 0; return () => { a |= 0; a = (a + 0x6
   const browser = await chromium.launch();
   const errors = [];
   const seenSteps = new Set(), seenOpts = new Set(), outcomes = {};
-  let shotN = 0;
+  let shotN = 0, checks = 0;
   for (let gi = 0; gi < GAMES; gi++) {
     const count = 5 + (gi % 11);
     const rnd = rngFrom(1000 + gi * 77);
@@ -94,6 +94,53 @@ function rngFrom(seed) { let a = seed >>> 0; return () => { a |= 0; a = (a + 0x6
       if (st.phase === 'night') {
         seenSteps.add(st.step);
         const card = '#main .card';
+        // Work the answer out again from the raw game, by a separate route, and compare with what is on screen.
+        const check = async (when) => {
+          const diff = await page.evaluate((step) => {
+            const g = window.__grimoire.S.game, ps = g.players, n = ps.length, card = document.querySelector('#main .card');
+            const TEAM = {}; window.__grimoire.E.DATA.CHARACTERS.concat(g.custom || []).forEach((c) => { TEAM[c.id] = c.team; });
+            const acts = (p) => (p.char === 'drunk' && p.believes ? p.believes : p.char);
+            const me = ps.findIndex((p) => p.alive && acts(p) === step);
+            const sel = ((g.night.picks[step] || {}).sel || []).map((id) => ps.find((p) => p.id === id));
+            const shown = card.querySelector('.answer .val');
+            if (step === 'empath' && me >= 0 && shown && (g.night.picks.empath || {}).val === undefined) {
+              const side = (dir) => { for (let k = 1; k < n; k++) { const q = ps[(me + dir * k + n * k) % n]; if (q.alive) return q; } return null; };
+              const set = new Set([side(1), side(-1)].filter(Boolean));
+              const want = [...set].filter((q) => q.align === 'evil').length;
+              if (String(want) !== shown.textContent.trim()) return 'Empath shows ' + shown.textContent + ' but should show ' + want;
+            }
+            if (step === 'oracle' && shown && (g.night.picks.oracle || {}).val === undefined) {
+              const want = ps.filter((p) => !p.alive && p.align === 'evil').length;
+              if (String(want) !== shown.textContent.trim()) return 'Oracle shows ' + shown.textContent + ' but should show ' + want;
+            }
+            if (step === 'fortuneteller' && sel.length === 2) {
+              const want = sel.some((q) => TEAM[q.char] === 'demon' || q.reminders.some((r) => r.kind === 'redherring')) ? 'YES' : 'NO';
+              const m = card.textContent.match(/True answer: (YES|NO)/);
+              if (!m || m[1] !== want) return 'Fortune Teller shows ' + (m && m[1]) + ' but should show ' + want;
+            }
+            if (step === 'seamstress' && sel.length === 2) {
+              const want = sel[0].align === sel[1].align ? 'the same' : 'different';
+              const m = card.textContent.match(/True answer: (the same|different)/);
+              if (m && m[1] !== want) return 'Seamstress shows ' + m[1] + ' but should show ' + want;
+            }
+            if (step === 'undertaker' && g.lastExecuted) {
+              const sel2 = card.querySelector('#ut-show');
+              if (sel2 && (g.night.picks.undertaker || {}).show === undefined && sel2.value !== g.lastExecuted.char) return 'Undertaker offers ' + sel2.value + ' but the executed player was ' + g.lastExecuted.char;
+            }
+            if (step === 'ravenkeeper' && sel.length === 1) {
+              const sel2 = card.querySelector('#rk-show');
+              if (sel2 && (g.night.picks.ravenkeeper || {}).show === undefined && sel2.value !== sel[0].char) return 'Ravenkeeper offers ' + sel2.value + ' but the player is ' + sel[0].char;
+            }
+            if (step === 'dreamer' && sel.length === 1) {
+              const a = card.querySelector('#dr-good'), b = card.querySelector('#dr-evil');
+              if (a && b && a.value !== sel[0].char && b.value !== sel[0].char) return 'Dreamer offers ' + a.value + ' and ' + b.value + ' but the player is ' + sel[0].char;
+            }
+            return '';
+          }, st.step);
+          if (diff) errors.push(`game ${gi} (${count}p) night ${st.night} ${when}: ${diff}`);
+          else checks++;
+        };
+        await check('on arrival');
         if (gi < 3) await shot('night-' + st.step);
         // selections
         const grid = page.locator(`${card} .picks`).first();
@@ -104,6 +151,7 @@ function rngFrom(seed) { let a = seed >>> 0; return () => { a |= 0; a = (a + 0x6
           if (gi < 6) await shot('night-' + st.step + '-picked');
         }
         await audit('night ' + st.step + ' picked');
+        await check('after choosing');
         if (gi % 4 === 0 && await has('#main [data-act="ahead-open"]')) { await click('#main [data-act="ahead-open"]'); await audit('look ahead'); await page.locator('#sheet-layer .seg button').nth(1).click(); await audit('look ahead next'); await click('#sheet-layer [data-act="sheet-close"]'); }
         if (await has(`${card} [data-act="gen-mark"]`)) {
           const marks = page.locator(`${card} [data-act="gen-mark"]`);
@@ -206,6 +254,7 @@ function rngFrom(seed) { let a = seed >>> 0; return () => { a |= 0; a = (a + 0x6
   console.log('steps seen:', [...seenSteps].sort().join(', '));
   console.log('outcomes seen:', [...seenOpts].sort().join(' | '));
   console.log('endings:', JSON.stringify(outcomes, null, 1));
+  console.log('answers cross-checked by a second calculation:', checks);
   console.log(errors.length ? 'ERRORS:\n' + errors.join('\n') : `no errors in ${GAMES} games`);
   process.exit(errors.length ? 1 : 0);
 })();

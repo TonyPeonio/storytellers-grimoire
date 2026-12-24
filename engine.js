@@ -59,7 +59,7 @@
     var script = {};
     D.CHARACTERS.forEach(function (c) { script[c.id] = !c.house; });
     return { count: 8, names: D.DEFAULT_NAMES.slice(), script: script, custom: [], style: { length: 'standard', feel: 'any' },
-      small: { mode: 'classic', meet: true, late: true, tune: true } };
+      small: { mode: 'classic', meet: true, late: true, tune: true }, jinxes: [] };
   }
 
   // ---------- game-style presets ----------
@@ -145,7 +145,7 @@
 
   function makePlayer(i, name) {
     return { id: 'p' + (i + 1), name: name, char: null, believes: null, align: 'good', alive: true, ghostVote: true,
-      reminders: [], notes: '', used: {}, died: null, needsTold: false };
+      reminders: [], notes: '', used: {}, died: null, needsTold: false, shown: [] };
   }
 
   function newGame(setup, rng) {
@@ -276,6 +276,7 @@
 
   function setChar(game, pid, charId, rng) {
     var p = P(game, pid);
+    if (p.char !== charId) endEffectsOf(game, p);
     p.char = charId; p.align = alignOfChar(game, charId);
     if (charId !== 'drunk') p.believes = null;
     if (game.phase === 'review') tidySetup(game, rng);
@@ -332,6 +333,11 @@
   }
   function clearMarksBy(game, byPid, kind) {
     game.players.forEach(function (p) { removeMarks(p, kind, byPid); });
+  }
+  /* A player who stops being a character takes that character's lasting effects with them:
+     a Poisoner's poison, a Witch's curse or a Nun's protection ends the moment they become someone else. */
+  function endEffectsOf(game, p) {
+    TEMP_KINDS.forEach(function (k) { clearMarksBy(game, p.id, k); });
   }
   function markerImpaired(p) { return hasMark(p, 'poisoned') || hasMark(p, 'drunk'); }
 
@@ -404,6 +410,31 @@
     var other = (isGood ? evils : goods).filter(function (id) { return id !== 'dreamer'; });
     var decoy = other.length ? pick(other, rng) : null;
     return isGood ? { good: t.char, evil: decoy, truth: 'good' } : { good: decoy, evil: t.char, truth: 'evil' };
+  }
+
+  /* Things about a fresh deal that a Storyteller would want to notice before starting. */
+  function dealNotes(game) {
+    var notes = [], n = game.players.length, name = function (p) { return p.name + ' (' + chName(game, p.char) + ')'; };
+    var learners = ['oracle', 'undertaker', 'fortuneteller', 'empath', 'dreamer', 'ravenkeeper', 'seamstress', 'artist'];
+    var good = game.players.filter(function (p) { return p.align === 'good'; });
+    var info = good.filter(function (p) { return learners.indexOf(p.char) >= 0; });
+    if (!info.length) notes.push('No one in this deal learns anything. The good team will have only talk to go on, so consider dealing again.');
+    else if (info.length === 1 && n >= 7) notes.push('Only ' + name(info[0]) + ' learns anything in this deal, which makes it hard for the good team.');
+    game.players.forEach(function (p) {
+      if (p.char !== 'nodashii') return;
+      var hit = noDashiiTargets(game).map(function (id) { return name(P(game, id)); });
+      if (hit.length) notes.push('The No Dashii, ' + p.name + ', poisons ' + hit.join(' and ') + ' from the first night.');
+    });
+    var pairs = [];
+    game.players.forEach(function (p, i) { var q = game.players[(i + 1) % n]; if (n > 2 && p.align === 'evil' && q.align === 'evil') pairs.push(p.name + ' and ' + q.name); });
+    if (pairs.length) notes.push('Evil players sit side by side: ' + pairs.join('; ') + '.');
+    var em = game.players.filter(function (p) { return p.char === 'empath'; })[0];
+    if (em) notes.push('The Empath, ' + em.name + ', has ' + empathInfo(game, em.id).count + ' evil ' + (empathInfo(game, em.id).count === 1 ? 'neighbour' : 'neighbours') + ' on the first night' + (impaired(game, em) ? ', but their ability is not working' : '') + '.');
+    var sw = game.players.filter(function (p) { return p.char === 'scarletwoman'; })[0];
+    if (sw && n === 5) notes.push('With 5 players the Scarlet Woman, ' + sw.name + ', only takes over if the Demon dies on the first day.');
+    var mayor = game.players.filter(function (p) { return p.char === 'mayor'; })[0];
+    if (mayor && n <= 6) notes.push('In a game this small the Mayor, ' + mayor.name + ', can win it on day two: three alive and no execution.');
+    return notes;
   }
 
   // ---------- log ----------
@@ -611,7 +642,7 @@
         minions.forEach(function (m, i) {
           if (swMust && i > 0) return;
           opts.push({ key: 'starpass', to: m.id, label: d.name + ' dies and ' + m.name + ' becomes the Imp',
-            detail: m.char === 'scarletwoman' && swMust ? 'The Scarlet Woman takes over whenever 5 or more players are alive.' : m.name + ' is the ' + chName(game, m.char) + '. With more than one Minion alive, you choose who becomes the Imp.' });
+            detail: m.char === 'scarletwoman' && swMust ? 'The Scarlet Woman takes over whenever 5 or more players are alive.' : m.name + ' is the ' + chName(game, m.char) + (minions.length === 1 ? ', the only living Minion.' : '. With more than one Minion alive, you choose who becomes the Imp.') });
         });
         if (!minions.length) opts.push({ key: 'kill', label: d.name + ' dies', detail: 'No Minion is alive to become the Imp, so good wins.' });
       } else {
@@ -654,12 +685,14 @@
       var m = P(game, opt.to);
       text = d.name + ' (Imp) kills themself. ' + m.name + ' (' + chName(game, m.char) + ') becomes the Imp.';
       log(game, text);
+      endEffectsOf(game, m);
       m.char = 'imp'; m.align = 'evil'; m.needsTold = true;
       killPlayer(game, d.id, 'demon', { noSW: true });
     } else if (opt.key === 'jump') {
       text = d.name + ' (Fang Gu) attacks ' + t.name + ' (' + chName(game, t.char) + '). ' + t.name + ' becomes an evil Fang Gu and ' + d.name + ' dies.';
       log(game, text);
       game.flags.fangJumped = true;
+      endEffectsOf(game, t);
       t.char = 'fanggu'; t.align = 'evil'; t.believes = null; t.needsTold = true;
       removeMarks(t, 'redherring');
       killPlayer(game, d.id, 'demon', { noSW: true });
@@ -695,7 +728,7 @@
     p.alive = false; p.ghostVote = true;
     p.died = { phase: game.phase, n: game.phase === 'night' ? game.nightNum : game.dayNum, cause: cause };
     if (game.phase === 'night' && game.night && game.night.deaths.indexOf(pid) < 0) game.night.deaths.push(pid);
-    TEMP_KINDS.forEach(function (k) { clearMarksBy(game, p.id, k); });
+    endEffectsOf(game, p);
     if (p.char === 'plaguecarrier' && worked) {
       ns.forEach(function (q) {
         if (q.id !== p.id) addMark(game, q, { kind: 'poisoned', src: 'plaguecarrier', by: null, text: 'Poisoned (Plague Carrier)', exp: tempExp(game) });
@@ -706,6 +739,7 @@
       var sw = game.players.filter(function (q) { return q.alive && q.char === 'scarletwoman' && !impaired(game, q); })[0];
       if (sw && aliveBefore >= 5) {
         log(game, sw.name + ' (Scarlet Woman) becomes the ' + chName(game, p.char) + '.');
+        endEffectsOf(game, sw);
         sw.char = p.char; sw.align = 'evil'; sw.needsTold = true;
       }
     }
@@ -820,7 +854,7 @@
     ch: ch, chName: chName, teamOf: teamOf, alignOfChar: alignOfChar, scriptByTeam: scriptByTeam,
     weightedSample: weightedSample, cleanStyle: cleanStyle, styleWeight: styleWeight, estimate: estimate,
     cleanSmall: cleanSmall, rulesFor: rulesFor, evilMeets: evilMeets, demonFrom: demonFrom, houseRules: houseRules,
-    sheetMust: sheetMust, rollSheetDecoys: rollSheetDecoys, sheetIds: sheetIds, gameList: gameList, freezeList: freezeList, prunePicks: prunePicks, noteShown: noteShown, missedSteps: missedSteps,
+    sheetMust: sheetMust, rollSheetDecoys: rollSheetDecoys, sheetIds: sheetIds, gameList: gameList, freezeList: freezeList, prunePicks: prunePicks, noteShown: noteShown, missedSteps: missedSteps, dealNotes: dealNotes, endEffectsOf: endEffectsOf,
     nightOrderFor: nightOrderFor, appliesOn: appliesOn, stepActors: stepActors, previewNight: previewNight,
     defaultSetup: defaultSetup, scriptIds: scriptIds, rollBag: rollBag, newGame: newGame, rerollAll: rerollAll,
     reshuffleSeats: reshuffleSeats, tidySetup: tidySetup, setChar: setChar, expectedCounts: expectedCounts,

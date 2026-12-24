@@ -4,7 +4,7 @@
   const D = window.CT_DATA, E = window.CT_ENGINE, CAT = window.CT_CATALOG;
   const KEY = 'grimoire.v1';
   const TEXT_SIZES = { normal: '100%', large: '112.5%', larger: '125%' };
-  const VERSION = '2026-12-23 b';
+  const VERSION = '2026-12-24 a';
   const rng = Math.random;
   const $ = (sel) => document.querySelector(sel);
 
@@ -56,11 +56,11 @@
       const out = { id: c.id, name: str(c.name, 40), team: c.team, icon: str(c.icon, 8) || '⭐', ability: str(c.ability, 400), first: !!c.first, other: !!c.other,
         when: c.when === 'early' ? 'early' : 'late', outsiderMod: Math.max(-2, Math.min(2, Number(c.outsiderMod) | 0)), setupByHand: !!c.setupByHand,
         reminders: (Array.isArray(c.reminders) ? c.reminders : []).filter((r) => typeof r === 'string' && r).slice(0, 8).map((r) => r.slice(0, 40)) };
+      if (c.from === 'online' || c.from === 'script') out.from = c.from;
       if (typeof c.afterFirst === 'string') { out.afterFirst = c.afterFirst; out.nFirst = Number(c.nFirst) || 0; }
       if (typeof c.afterOther === 'string') { out.afterOther = c.afterOther; out.nOther = Number(c.nOther) || 0; }
       if (str(c.firstNote)) out.firstNote = str(c.firstNote, 700);
       if (str(c.otherNote)) out.otherNote = str(c.otherNote, 700);
-      if (c.from === 'online' || c.from === 'script') out.from = c.from;
       return out;
     });
   }
@@ -96,7 +96,7 @@
       g.scriptIds = chars(g.scriptIds); g.bluffs = chars(g.bluffs).slice(0, 3);
       if (Array.isArray(g.sheetDecoys)) g.sheetDecoys = chars(g.sheetDecoys);
       if (g.sheetCore !== undefined) g.sheetCore = chars(g.sheetCore);
-      if (g.sheetMode !== 'full') delete g.sheetMode;
+      if (g.sheetMode !== 'full' && g.sheetMode !== 'compact') delete g.sheetMode;
       g.style = E.cleanStyle(g.style);
       g.rules = isObj(g.rules) ? { evilMeet: !!g.rules.evilMeet, demonFrom: g.rules.demonFrom === 3 ? 3 : 2, smallTune: !!g.rules.smallTune } : { evilMeet: false, demonFrom: 2, smallTune: false };
       g.jinxes = soundJinxes(g.jinxes).filter((j) => known(j.a) && known(j.b));
@@ -110,7 +110,7 @@
       g.winReason = str(g.winReason);
       if (g.phase === 'over' && !g.winner) return false;
       if ((g.phase === 'night' || g.phase === 'day') && g.nightNum < 1) return false;
-      if (g.phase === 'night') {
+      if (g.phase === 'night' || (g.phase === 'over' && isObj(g.night))) {
         if (!isObj(g.night)) return false;
         const n = g.night, picks = {};
         Object.keys(isObj(n.picks) ? n.picks : {}).forEach((k) => {
@@ -125,9 +125,9 @@
         });
         n.picks = picks; n.done = isObj(n.done) ? n.done : {}; n.deaths = (Array.isArray(n.deaths) ? n.deaths : []).filter(pid); n.num = g.nightNum;
         if (typeof n.stepId !== 'string' || E.nightOrder(g).indexOf(n.stepId) < 0) n.stepId = 'dusk';
-        g.day = null;
+        if (g.phase === 'night') g.day = null;
       } else if (g.night !== null && g.night !== undefined) g.night = null;
-      if (g.phase === 'day') {
+      if (g.phase === 'day' || (g.phase === 'over' && isObj(g.day))) {
         if (!isObj(g.day)) return false;
         const d = g.day;
         d.noms = (Array.isArray(d.noms) ? d.noms : []).filter((m) => isObj(m) && pid(m.by) && pid(m.on)).map((m) => ({ id: str(m.id) || E.uid('n'), by: m.by, on: m.on,
@@ -141,7 +141,7 @@
         d.execDied = pid(d.execDied) ? d.execDied : (d.execDied === undefined ? undefined : null);
         if (d.execDied === undefined) delete d.execDied;
         d.num = g.dayNum;
-      } else if (g.phase !== 'over' && g.day) g.day = null;
+      } else if (g.day) g.day = null;
       // A game dealt before the app kept a per-game character list plays with the whole script.
       if (!g.sheetDecoys) { g.sheetDecoys = []; g.sheetMode = 'full'; }
       return true;
@@ -155,7 +155,7 @@
     const custom = soundCustom(su.custom);
     const script = Object.assign({}, f.setup.script);
     if (isObj(su.script)) Object.keys(su.script).forEach((k) => { if ((script[k] !== undefined || custom.some((c) => c.id === k)) && typeof su.script[k] === 'boolean') script[k] = su.script[k]; });
-    const setup = { count: Math.max(D.MIN_PLAYERS, Math.min(D.MAX_PLAYERS, (su.count | 0) || 8)), names: names.concat(f.setup.names.filter((n) => names.indexOf(n) < 0)).slice(0, D.MAX_PLAYERS),
+    const setup = { count: Math.max(D.MIN_PLAYERS, Math.min(D.MAX_PLAYERS, (su.count | 0) || 8)), names: (Array.isArray(su.names) ? names : f.setup.names).slice(0, D.MAX_PLAYERS),
       script: script, custom: custom, style: E.cleanStyle(su.style), small: E.cleanSmall(su.small), jinxes: soundJinxes(su.jinxes) };
     while (setup.names.length < D.MAX_PLAYERS) setup.names.push('');
     const ui = isObj(s.ui) ? s.ui : {};
@@ -531,6 +531,12 @@
     </div>`;
   }
   /* On an iPhone in Safari, the app is safer and nicer from the Home Screen. Say so once. */
+  /* Two players with the same name are hard to tell apart on every later screen. */
+  function nameClash() {
+    const seen = {}, twice = [];
+    S.setup.names.slice(0, S.setup.count).forEach((n) => { const k = String(n || '').trim().toLowerCase(); if (!k) return; if (seen[k] === 1) twice.push(String(n).trim()); seen[k] = (seen[k] || 0) + 1; });
+    return twice.length ? `<p class="note warn">More than one player is called ${esc(listAnd(twice))}. Give them different names so you can tell them apart later.</p>` : '';
+  }
   function installTip() {
     let show = false;
     try { show = !window.claude && !S.ui.tipSeen && /iPhone|iPad|iPod/.test(navigator.userAgent) && navigator.standalone === false; } catch (e) { show = false; }
@@ -581,6 +587,7 @@
     <div class="card">
       <div><h3>Seating</h3><p class="small muted">Seat 1 can be anyone. Carry on clockwise around the circle.</p></div>
       <div class="list">${rows}</div>
+      <div id="name-clash">${nameClash()}</div>
       <div class="btns"><button class="btn sm" data-act="names-open">Type or paste a list</button><button class="btn sm" data-act="shuffle-seats">Shuffle the seating</button></div>
     </div>
     <div class="card">
@@ -609,6 +616,7 @@
       ${g.players.map((q) => C(q.char)).filter((c) => c.setupByHand).map((c) => `<p class="note warn">${esc(c.name)} changes how the game is set up in a way the app cannot apply by itself. Read its ability and adjust the deal by hand if needed.</p>`).join('')}
       <div class="list">${g.players.map((p, i) => `<div class="li tap" role="button" tabindex="0" data-act="sheet-char" data-pid="${p.id}"><span class="seat">${i + 1}</span>${disc(p.char, 'sm')}<span class="grow stack" style="gap:1px">${playerLine(p)}</span><span class="chev">swap ›</span></div>`).join('')}</div>
       <p class="small muted">Tap a character's name to see what it does. Tap anywhere else on a row to swap that player's character by hand.</p>
+      ${E.dealNotes(g).length ? `<div class="stack" id="deal-notes"><span class="eyebrow">Worth knowing about this deal</span>${E.dealNotes(g).map((t) => `<p class="note">${lk(t)}</p>`).join('')}</div>` : ''}
       <div class="btns"><button class="btn sm" data-act="reroll">Deal again</button><button class="btn sm" data-act="reseat">Same characters, new seats</button></div>
       <p class="small muted" id="deal-style">Game style: ${D.STYLES.length[E.cleanStyle(g.style).length].name.toLowerCase()} length, ${D.STYLES.feel[E.cleanStyle(g.style).feel].name.toLowerCase()} feel. Dealing again keeps to it.</p>
     </div>
@@ -743,6 +751,13 @@
     if (id === 'ravenkeeper') return E.holders(g, 'ravenkeeper').filter((p) => g.night.deaths.indexOf(p.id) >= 0)[0] || null;
     if (['dusk', 'dawn', 'minioninfo', 'demoninfo', 'told-pre', 'told-post'].indexOf(id) >= 0) return null;
     return E.livingHolder(g, id);
+  }
+  /* Everything recorded tonight, for a last look before the town wakes. */
+  function nightRecap() {
+    const g = G(), label = 'Night ' + g.nightNum;
+    const lines = g.log.filter((l) => l.when === label && !/^Night \d+ begins\.$/.test(l.text));
+    if (!lines.length) return '';
+    return `<details id="recap"><summary>What happened tonight (${lines.length})</summary><div class="stack">${lines.map((l) => `<p>${lk(l.text)}</p>`).join('')}</div></details>`;
   }
   function missedHtml() {
     const missed = E.missedSteps(G());
@@ -942,6 +957,7 @@
         return `<h2>Dawn</h2>${say('The sun rises. Everyone, open your eyes.' + (names.length ? ' Last night, ' + esc(listAnd(names)) + ' died.' : ' No one died in the night.'))}
           ${toldBlock()}
           ${missedHtml()}
+          ${nightRecap()}
           ${names.length ? todo('Do not say how they died or what they were. Dead players still talk, and each keeps one vote for the rest of the game.') : ''}
           ${first ? todo('Day one: give the town a few minutes to talk before you open nominations.') : ''}`;
       }
@@ -1142,7 +1158,8 @@
       if (l.when !== last) { out += `<div class="log-when">${esc(l.when)}</div>`; last = l.when; }
       out += `<div class="log-li">${lk(l.text)}</div>`;
     });
-    return `<div><p class="eyebrow">For your eyes only</p><h2>What has happened</h2></div><div class="stack" style="gap:4px">${out || '<p class="muted">Nothing yet.</p>'}</div>`;
+    return `<div><p class="eyebrow">For your eyes only</p><h2>What has happened</h2></div><div class="stack" style="gap:4px">${out || '<p class="muted">Nothing yet.</p>'}</div>
+      ${g.log.length ? '<button class="btn sm" data-act="log-copy">Copy the whole log</button>' : ''}`;
   }
 
   // ---------- sheets ----------
@@ -1859,6 +1876,7 @@
     'win-no'() { commit(() => { G().pendingWin = null; }); },
     'end-open'() { U.sheet = { type: 'end' }; renderSheet(); },
     'end-set'(d) { commit(() => { E.confirmWin(G(), d.team, 'Called by the Storyteller.'); remember(G()); S.ui.tab = 'phase'; U.sheet = null; }); },
+    'log-copy'() { const g = G(); let last = ''; copyText(g.log.map((l) => { const head = l.when !== last ? '\n' + l.when + '\n' : ''; last = l.when; return head + '- ' + l.text; }).join('\n').trim(), 'Log copied.'); },
     'summary-copy'() { copyText('Storyteller\'s Grimoire\n' + summaryText(gameRecord(G())), 'Result copied.'); },
     'history-open'() { U.sheet = { type: 'history' }; renderSheet(); },
     'history-copy'(d) { const h = S.history[Number(d.i)]; if (h) copyText('Storyteller\'s Grimoire\n' + summaryText(h), 'Result copied.'); },
@@ -1874,6 +1892,7 @@
       const used = names.slice(0, D.MAX_PLAYERS);
       S.setup.count = used.length;
       S.setup.names = used.concat(S.setup.names.filter((n) => used.indexOf(n) < 0)).slice(0, D.MAX_PLAYERS);
+      while (S.setup.names.length < D.MAX_PLAYERS) S.setup.names.push('');
       U.sheet = null; save(); render();
       toast(names.length > D.MAX_PLAYERS ? 'Used the first ' + D.MAX_PLAYERS + ' names. That is the most a game can seat.' : plural(used.length, 'player') + ' seated in that order.');
     },
@@ -1972,11 +1991,11 @@
     if (k === 'catq') { U.cat.q = el.value; paintResults(); return; }
     if (k === 'ccicon') { el.dataset.touched = '1'; return; }
     if (k === 'ccname') { const ic = document.getElementById('cc-icon'), team = document.getElementById('cc-team'); if (ic && !ic.dataset.touched) ic.value = el.value.trim() ? CAT.guessIcon(el.value, team ? team.value : 'townsfolk') : ''; return; }
-    if (k === 'name') { S.setup.names[Number(el.dataset.i)] = el.value; save(); }
+    if (k === 'name') { S.setup.names[Number(el.dataset.i)] = el.value.slice(0, 20); save(); const clash = document.getElementById('name-clash'); if (clash) clash.innerHTML = nameClash(); }
     else if (k === 'pname') {
       const p = P(el.dataset.pid);
       if (p && el.value.trim()) {
-        p.name = el.value.trim(); save();
+        p.name = el.value.trim().slice(0, 20); save();
         const head = document.querySelector('#sheet-layer .sheet-head h3');
         if (head) head.textContent = p.name;
       }
@@ -2053,5 +2072,5 @@
   } catch (e) { /* offline copy is optional */ }
 
   window.__grimoireSheet = (mode) => { const c = document.createElement('canvas'); const info = window.CT_SHEET.draw(c, sheetModel(mode)); return { info: info, url: c.toDataURL('image/png') }; };
-  window.__grimoire = { get S() { return S; }, E: E, render: render, A: A, U: U, VERSION: VERSION, get errors() { return errLog; } };
+  window.__grimoire = { get S() { return S; }, E: E, render: render, A: A, U: U, VERSION: VERSION, get errors() { return errLog; }, get undoDepth() { return undoStack.length; } };
 })();

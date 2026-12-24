@@ -972,8 +972,48 @@ let passed = 0;
     assert.strictEqual(await page.locator('#jinxes').count(), 0); // the Imp is switched off, so nothing applies
   });
 
+  await test('deal notes, duplicate names, the night recap at dawn and a copyable log', async (page) => {
+    await page.fill('#name-1', 'ada');
+    assert.match(await text(page, '#name-clash'), /More than one player is called ada/);
+    await page.fill('#name-1', 'Bram');
+    assert.strictEqual((await text(page, '#name-clash')).trim(), '');
+    await cast(page, ['undertaker', 'nodashii', 'empath', 'poisoner', 'mayor', 'saint', 'slayer']);
+    await page.click2('[data-act="undo"]');
+    const notes = await text(page, '#deal-notes');
+    assert.match(notes, /The No Dashii, Bram, poisons Cleo \(Empath\) and Ada \(Undertaker\) from the first night/);
+    assert.match(notes, /The Empath, Cleo, has 2 evil neighbours on the first night, but their ability is not working/);
+    assert.doesNotMatch(notes, /Evil players sit side by side/); // Bram and Dov have Cleo between them
+    await page.locator('#deal-notes .clink', { hasText: 'No Dashii' }).first().click();
+    assert.strictEqual(await page.locator('#info-layer .info').count(), 1); await page.click2('[data-act="info-close"]');
+    await page.click2('[data-act="begin-night1"]');
+    await page.click2('[data-act="night-goto"][data-id="poisoner"]'); await pickName(page, '#main', 'Greta'); await page.click2('[data-act="choice-confirm"]');
+    await page.click2('[data-act="night-goto"][data-id="empath"]'); await page.click2('[data-act="card-num"]'); await page.click2('[data-act="card-close"]');
+    await page.click2('[data-act="night-goto"][data-id="dawn"]');
+    await page.locator('#recap summary').click();
+    assert.match(await text(page, '#recap'), /What happened tonight \(2\)[\s\S]*Dov \(Poisoner\) poisons Greta[\s\S]*Shown to Cleo \(Empath\): Evil neighbours: 2/);
+    await page.click2('[data-act="tab"][data-t="log"]');
+    await page.g(() => { navigator.clipboard.writeText = (x) => { window.__copied = x; return Promise.resolve(); }; });
+    await page.click2('[data-act="log-copy"]');
+    assert.match(await page.g(() => window.__copied), /^Night 1\n- Night 1 begins\.\n- Dov \(Poisoner\) poisons Greta\.\n- Shown to Cleo/);
+    // a deal where no one learns anything says so
+    const quiet = await page.g(() => { const { E } = window.__grimoire; const s = E.defaultSetup(); s.count = 5; const g = E.newGame(s, E.mulberry32(1)); ['soldier', 'imp', 'slayer', 'poisoner', 'mayor'].forEach((c, i) => { g.players[i].char = c; g.players[i].align = E.alignOfChar(g, c); }); return E.dealNotes(g); });
+    assert(quiet.some((n) => /No one in this deal learns anything/.test(n)) && quiet.some((n) => /Mayor, Esme, can win it on day two/.test(n)));
+  });
+
+  await test('a Poisoner who becomes the Imp stops poisoning, on screen as well as in the rules', async (page) => {
+    await cast(page, ['fortuneteller', 'imp', 'empath', 'poisoner', 'mayor', 'saint', 'soldier']);
+    await page.g(() => { const { S, E, render } = window.__grimoire; E.startDay(S.game); E.noExecution(S.game); E.startNight(S.game); render(); });
+    await page.click2('[data-act="night-goto"][data-id="poisoner"]'); await pickName(page, '#main', 'Cleo'); await page.click2('[data-act="choice-confirm"]');
+    assert.strictEqual(await page.locator('.stp.off', { hasText: 'Empath' }).count(), 1);
+    await page.click2('[data-act="night-goto"][data-id="imp"]'); await pickName(page, '#main', 'Bram');
+    assert.match(await page.locator('.opt.rec').innerText(), /Dov is the Poisoner, the only living Minion/);
+    await page.click2('.opt.rec');
+    assert.strictEqual(await page.locator('.stp.off', { hasText: 'Empath' }).count(), 0); // the new Imp no longer poisons
+    assert(!(await state(page)).players[2].reminders.some((r) => r.kind === 'poisoned'));
+  });
+
   await browser.close();
   console.log(errors.length ? 'ERRORS:\n' + errors.join('\n\n') : passed + ' interface scenarios passed');
-  if (!errors.length && passed !== 31) { console.log('but ' + passed + ' is not the 31 expected'); process.exit(1); }
+  if (!errors.length && passed !== 33) { console.log('but ' + passed + ' is not the 33 expected'); process.exit(1); }
   process.exit(errors.length ? 1 : 0);
 })();

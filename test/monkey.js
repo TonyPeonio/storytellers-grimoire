@@ -49,7 +49,22 @@ function rngFrom(seed) { let a = seed >>> 0; return () => { a |= 0; a = (a + 0x6
             const rare = ['abandon', 'abandon-ask', 'again', 'to-setup', 'undo', 'menu', 'backup-load', 'report-clear', 'win-yes', 'end-set', 'end-open'];
             if (r3 > 0.07) { const common = els.filter((el) => rare.indexOf(el.dataset.act) < 0); if (common.length) els = common; }
             if (!els.length) { out.did = 'nothing-to-tap'; }
-            else { const el = els[Math.floor(r1 * els.length)]; out.did = el.dataset.act + (el.dataset.step ? ':' + el.dataset.step : ''); el.click(); }
+            else {
+              const el = els[Math.floor(r1 * els.length)]; out.did = el.dataset.act + (el.dataset.step ? ':' + el.dataset.step : '');
+              // now and then, check that undo puts the game back exactly as it was before the tap
+              const probe = r2 < 0.06 && el.dataset.act !== 'undo';
+              // contents are compared with keys in a fixed order: the order a save lists its fields in does not matter
+              const canon = (v) => (Array.isArray(v) ? v.map(canon) : v && typeof v === 'object' ? Object.keys(v).sort().reduce((o, k) => { o[k] = canon(v[k]); return o; }, {}) : v);
+              const before = probe ? JSON.stringify(canon(G.S.game)) : '', depth = G.undoDepth, tabBefore = G.S.ui.tab;
+              el.click();
+              if (probe && G.undoDepth === depth + 1 && !G.errors.length) {
+                G.A.undo();
+                const now = JSON.stringify(canon(G.S.game));
+                if (now !== before) { let at = 0; while (at < before.length && before[at] === now[at]) at++; out.bad.push('undo after "' + out.did + '" did not put the game back exactly: "…' + before.slice(Math.max(0, at - 90), at + 60) + '…" became "…' + now.slice(Math.max(0, at - 90), at + 60) + '…"'); }
+                if (G.S.ui.tab !== tabBefore && G.S.game) out.bad.push('undo after "' + out.did + '" left a different tab: ' + tabBefore + ' -> ' + G.S.ui.tab);
+                out.did += ' +undo';
+              }
+            }
           }
         }
         // ---- checks ----
@@ -71,6 +86,10 @@ function rngFrom(seed) { let a = seed >>> 0; return () => { a |= 0; a = (a + 0x6
         for (const el of layer.querySelectorAll('button, input, select, textarea, h2, h3, .card, .sheet, .info')) {
           const r = el.getBoundingClientRect();
           if (r.width && r.height && !el.closest('.steps') && (r.right > window.innerWidth + 2 || r.left < -2)) { out.bad.push('off the side of the screen: <' + el.tagName.toLowerCase() + ' class="' + el.className + '"> ' + (el.textContent || '').trim().slice(0, 40)); break; }
+        }
+        for (const el of layer.querySelectorAll('.btn, .pk, .tab, .mini, .switch, .stp, .icon-btn, .seg button, .opt, .tok')) {
+          const r = el.getBoundingClientRect();
+          if (r.width && r.height && (r.height < 30 || r.width < 30)) { out.bad.push('tap target too small (' + Math.round(r.width) + 'x' + Math.round(r.height) + '): ' + el.className + ' ' + (el.textContent || '').trim().slice(0, 30)); break; }
         }
         for (const el of layer.querySelectorAll('.btn')) {
           if (el.getClientRects().length && el.scrollWidth > el.clientWidth + 2) { out.bad.push('button text cut off: ' + el.textContent.trim().slice(0, 50)); break; }
@@ -99,7 +118,18 @@ function rngFrom(seed) { let a = seed >>> 0; return () => { a |= 0; a = (a + 0x6
       acts.add(res.did.split(':')[0]); if (res.phase) reached.add(res.phase);
       const bad = res.bad.concat(pageErrors.splice(0));
       if (bad.length) { problems.push(`run ${run} (${size.join('x')}) step ${step} after "${res.did}" [${res.phase || 'setup'}]: ${[...new Set(bad)].join(' | ')}\n   trail: ${trail.filter((x) => !/^(char-info|info-close|tab|script-tab|player|sheet-close|town-view|type|select)/.test(x)).slice(-40).join(' > ')}`); break; }
-      if (rnd() < 0.012) { await page.reload(); await page.waitForFunction(() => window.__grimoire && window.__grimoire.S); trail.push('RELOAD'); }
+      if (rnd() < 0.012) {
+        // a reload must bring back exactly the same game and setup
+        // compared with keys in a fixed order: the order a save lists its fields in does not matter, what they hold does
+        const snap = () => page.evaluate(() => { const sort = (v) => (Array.isArray(v) ? v.map(sort) : v && typeof v === 'object' ? Object.keys(v).sort().reduce((o, k) => { o[k] = sort(v[k]); return o; }, {}) : v); const S = window.__grimoire.S; return JSON.stringify(sort({ game: S.game, setup: S.setup, known: S.known, history: S.history })); });
+        const before = await snap();
+        await page.reload(); await page.waitForFunction(() => window.__grimoire && window.__grimoire.S); trail.push('RELOAD');
+        const after = await snap();
+        if (before !== after) {
+          let at = 0; while (at < before.length && before[at] === after[at]) at++;
+          problems.push(`run ${run} step ${step}: a reload changed the saved state near "…${before.slice(Math.max(0, at - 70), at + 50)}…" which became "…${after.slice(Math.max(0, at - 70), at + 50)}…"\n   trail: ${trail.slice(-12).join(' > ')}`); break;
+        }
+      }
     }
     await ctx.close();
   }

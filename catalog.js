@@ -100,8 +100,10 @@
     var ability = clean(role.ability, 400), mod = parseSetup(ability);
     var c = { id: 'x_' + normId(role.id), name: clean(role.name, 40), team: role.team, icon: guessIcon(role.name, role.team), ability: ability,
       first: fi >= 0, other: oi >= 0, when: 'late', outsiderMod: mod, setupByHand: !!role.setup && !mod, reminders: reminders(role), from: 'online' };
-    if (fi >= 0) { c.afterFirst = anchor(cat.first, fi, D.FIRST_NIGHT); c.nFirst = fi; c.firstNote = clean(role.firstNightReminder, 700); }
-    if (oi >= 0) { c.afterOther = anchor(cat.other, oi, D.OTHER_NIGHTS); c.nOther = oi; c.otherNote = clean(role.otherNightReminder, 700); }
+    if (fi >= 0) { c.afterFirst = anchor(cat.first, fi, D.FIRST_NIGHT); c.nFirst = fi; }
+    if (oi >= 0) { c.afterOther = anchor(cat.other, oi, D.OTHER_NIGHTS); c.nOther = oi; }
+    if (fi >= 0 && clean(role.firstNightReminder, 700)) c.firstNote = clean(role.firstNightReminder, 700);
+    if (oi >= 0 && clean(role.otherNightReminder, 700)) c.otherNote = clean(role.otherNightReminder, 700);
     return c;
   }
   /* A character written out in full inside a pasted script. */
@@ -109,9 +111,12 @@
     var team = TEAMS.indexOf(o.team) >= 0 ? o.team : null, name = clean(o.name, 40);
     if (!team || !name) return null;
     var ability = clean(o.ability, 400), mod = parseSetup(ability);
-    return { id: 'x_' + (normId(o.id) || normId(name)), name: name, team: team, icon: guessIcon(name, team), ability: ability,
+    var c = { id: 'x_' + (normId(o.id) || normId(name)), name: name, team: team, icon: guessIcon(name, team), ability: ability,
       first: Number(o.firstNight) > 0, other: Number(o.otherNight) > 0, when: 'late', outsiderMod: mod, setupByHand: !!o.setup && !mod,
-      reminders: reminders(o), firstNote: clean(o.firstNightReminder, 700), otherNote: clean(o.otherNightReminder, 700), from: 'script' };
+      reminders: reminders(o), from: 'script' };
+    if (clean(o.firstNightReminder, 700)) c.firstNote = clean(o.firstNightReminder, 700);
+    if (clean(o.otherNightReminder, 700)) c.otherNote = clean(o.otherNightReminder, 700);
+    return c;
   }
   /* Reads a script file: a JSON list of character ids, or of objects with an id. */
   function parseScript(text) {

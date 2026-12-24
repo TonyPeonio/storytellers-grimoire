@@ -703,4 +703,26 @@ test('what players were shown, and the dawn check for undone steps', () => {
   assert.deepStrictEqual(CAT.shapeJinxes(null), []); assert.deepStrictEqual(CAT.shapeJinxes([{ id: 'a' }, 'x', { id: 'b', jinx: [{ id: 'b', reason: 'self' }, { id: 'c' }] }]), []);
 });
 
+test('a character\'s lasting effects end when the player becomes someone else', () => {
+  const g = mk(['soldier', 'imp', 'oracle', 'undertaker', 'poisoner', 'witch', 'nun', 'empath']);
+  E.startDay(g); E.noExecution(g); E.startNight(g);
+  const po = byChar(g, 'poisoner'), wi = byChar(g, 'witch'), or = byChar(g, 'oracle'), em = byChar(g, 'empath'), imp = byChar(g, 'imp');
+  E.applyChoice(g, 'poisoner', po.id, or.id); E.applyChoice(g, 'witch', wi.id, em.id);
+  assert(E.impaired(g, or) && E.hasMark(em, 'cursed'));
+  // the Imp passes to the Poisoner: the poison ends, the Witch's curse stays
+  const plan = E.planDemonKill(g, imp.id, imp.id), toPoisoner = plan.options.find(o => o.key === 'starpass' && o.to === po.id);
+  E.applyDemonKill(g, plan, toPoisoner);
+  assert.strictEqual(po.char, 'imp'); assert(!E.impaired(g, or), 'poison ended with the Poisoner'); assert(E.hasMark(em, 'cursed'));
+  // a manual change of the Witch ends her curse; changing someone to the same character changes nothing
+  E.setChar(g, wi.id, 'witch', E.mulberry32(1)); assert(E.hasMark(em, 'cursed'));
+  E.setChar(g, wi.id, 'slayer', E.mulberry32(1)); assert(!E.hasMark(em, 'cursed'));
+  // a Nun's protection ends if she is changed
+  const nun = byChar(g, 'nun');
+  E.applyChoice(g, 'nun', nun.id, or.id); assert(E.hasMark(or, 'protected'));
+  E.setChar(g, nun.id, 'mayor', E.mulberry32(1)); assert(!E.hasMark(or, 'protected'));
+  // a new player record is already in its saved shape
+  const fresh = E.newGame(E.defaultSetup(), E.mulberry32(2));
+  assert.deepStrictEqual(fresh.players[0].shown, []);
+});
+
 console.log(passed + ' engine tests passed');

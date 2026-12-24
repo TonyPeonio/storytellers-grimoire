@@ -50,13 +50,13 @@ h3 { font-size: 1.25rem; }
 
 /* ---------- top bar ---------- */
 #top { display: flex; align-items: center; gap: 10px; padding: 8px 16px; border-bottom: 1px solid var(--line); flex: none; min-height: 52px; }
-.brand { font-family: var(--font-display); font-weight: 700; font-size: 1.45rem; line-height: 1; }
-.phase { margin-left: 2px; padding: 3px 10px; border-radius: 99px; font-weight: 700; font-size: .85rem; letter-spacing: .04em; text-transform: uppercase; background: var(--ink-3); color: var(--bone-dim); white-space: nowrap; }
+.brand { flex: none; font-family: var(--font-display); font-weight: 700; font-size: 1.45rem; line-height: 1; }
+.phase { margin-left: 2px; min-width: 0; overflow: hidden; text-overflow: ellipsis; padding: 3px 10px; border-radius: 99px; font-weight: 700; font-size: .85rem; letter-spacing: .04em; text-transform: uppercase; background: var(--ink-3); color: var(--bone-dim); white-space: nowrap; }
 .phase.night { background: #2a2a55; color: #c9cbff; }
 .phase.day { background: #5a4313; color: #ffe2a0; }
 .phase.over { background: #4a1d2a; color: #ffc2cc; }
 .top-sp { flex: 1; }
-.icon-btn { width: 44px; height: 44px; display: grid; place-items: center; border-radius: 12px; color: var(--bone); font-size: 1.25rem; }
+.icon-btn { width: 44px; height: 44px; flex: none; display: grid; place-items: center; border-radius: 12px; color: var(--bone); font-size: 1.25rem; }
 .icon-btn:active { background: var(--ink-3); }
 .icon-btn[disabled] { opacity: .3; }
 
